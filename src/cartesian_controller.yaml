@@ -192,7 +192,7 @@ cartesian_controller:
   use_local_jacobian:
     type: bool
     default_value: false
-    description: "If true, we use the local jacobian for computations, otherwise we use the world jacobian."
+    description: "If true, we use the local jacobian for computations, otherwise we use the world jacobian. With true, the pose error, its clip, the diagonal stiffness and damping and the target_wrench feed-forward are all expressed along the end effector's own axes (the wrench's header frame is not read); with false along the base frame's axes."
 
   topics:
     target_pose:
@@ -350,6 +350,80 @@ cartesian_controller:
       type: string
       default_value: "target_stiffness"
       description: "Topic name for receiving variable stiffness updates (std_msgs/Float64MultiArray with 6 elements: [k_pos_x, k_pos_y, k_pos_z, k_rot_x, k_rot_y, k_rot_z])"
+
+  variable_damping_ratio:
+    topic:
+      type: string
+      default_value: "target_damping_ratio"
+      description: "Topic for per-axis damping ratios while running (std_msgs/Float64MultiArray, 6 elements: [x, y, z, rx, ry, rz], in the controller's frame: the end effector's with use_local_jacobian, else the base's). Until the first message the damping comes from the task parameters as before. After it, the damping of axis i is 2 ratio_i sqrt(k_i m_i), recomputed every cycle: k_i the stiffness in use, m_i the diagonal of the operational-space inertia (J M^-1 J^T)^-1 at the current configuration (1 with use_operational_space, whose law already divides by it). Only one publisher is accepted, as for the other command topics."
+    min:
+      type: double
+      default_value: 0.1
+      description: "Smallest accepted damping ratio; smaller values are clamped."
+      validation:
+        bounds<>: [0.0, 10.0]
+    max:
+      type: double
+      default_value: 5.0
+      description: "Largest accepted damping ratio; larger values are clamped."
+      validation:
+        bounds<>: [0.0, 10.0]
+    min_mass:
+      type: double
+      default_value: 0.1
+      description: "Floor on the translational effective mass m_i [kg] used for the damping."
+      validation:
+        bounds<>: [0.0, 1000.0]
+    max_mass:
+      type: double
+      default_value: 50.0
+      description: "Ceiling on the translational effective mass m_i [kg] (near a singularity the operational-space inertia grows without bound)."
+      validation:
+        bounds<>: [0.0, 1000.0]
+    min_inertia:
+      type: double
+      default_value: 0.001
+      description: "Floor on the rotational effective inertia m_i [kg m^2] used for the damping."
+      validation:
+        bounds<>: [0.0, 100.0]
+    max_inertia:
+      type: double
+      default_value: 5.0
+      description: "Ceiling on the rotational effective inertia m_i [kg m^2]."
+      validation:
+        bounds<>: [0.0, 100.0]
+    joint_armature:
+      __map_joints:
+        value:
+          type: double
+          default_value: 0.0
+          description: "Reflected rotor inertia [kg m^2] added to the joint's diagonal entry of the URDF mass matrix before the operational-space inertia is computed (the URDF carries none; the simulated FR3 has 0.1 per joint in the teleoperation cells). Used only for the damping-ratio rule."
+          validation:
+            bounds<>: [0.0, 10.0]
+    max_damping_step:
+      type: double
+      default_value: 1.0
+      description: "Sampled-damping guard: if dt times the largest eigenvalue of M^-1 J^T D J exceeds this value (a sampled damper with a one-cycle delay is unstable near 1, without delay near 2), all six damping values are scaled down by the same factor. dt is 1 / the controller's update rate. 0 disables the guard."
+      validation:
+        bounds<>: [0.0, 2.0]
+
+  variable_error_clip:
+    topic:
+      type: string
+      default_value: "target_error_clip"
+      description: "Topic for the per-axis error clip while running (std_msgs/Float64MultiArray, 6 elements: [x, y, z, rx, ry, rz] in m and rad, in the controller's frame). While received, it replaces task.error_clip (limit_error still switches clipping on or off). Only one publisher is accepted."
+    max_translational:
+      type: double
+      default_value: 0.10
+      description: "Largest accepted translational clip [m]; topic values are clamped to [0, this]."
+      validation:
+        bounds<>: [0.0, 1.0]
+    max_rotational:
+      type: double
+      default_value: 0.5
+      description: "Largest accepted rotational clip [rad]; topic values are clamped to [0, this]."
+      validation:
+        bounds<>: [0.0, 3.2]
 
   enable_introspection:
     type: bool

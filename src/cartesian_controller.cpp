@@ -10,6 +10,7 @@
 
 #include <pinocchio/algorithm/aba.hpp>
 #include <pinocchio/algorithm/compute-all-terms.hpp>
+#include <pinocchio/algorithm/crba.hpp>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
 #include <pinocchio/multibody/fwd.hpp>
@@ -87,6 +88,14 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     new_target_stiffness_ = false;
     setStiffnessAndDamping();
   }
+  if (new_target_damping_ratio_) {
+    parse_target_damping_ratio_();
+    new_target_damping_ratio_ = false;
+  }
+  if (new_target_error_clip_) {
+    parse_target_error_clip_();
+    new_target_error_clip_ = false;
+  }
 
   pinocchio::forwardKinematics(model_, data_, q_pin, dq);
   pinocchio::updateFramePlacements(model_, data_);
@@ -134,8 +143,13 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
   }
 
   if (params_.limit_error) {
-    max_delta_ << params_.task.error_clip.x, params_.task.error_clip.y, params_.task.error_clip.z,
-      params_.task.error_clip.rx, params_.task.error_clip.ry, params_.task.error_clip.rz;
+    if (use_topic_error_clip_) {
+      // Per-axis clip from the topic (already clamped to [0, max]) replaces the parameters while received.
+      max_delta_ = topic_error_clip_;
+    } else {
+      max_delta_ << params_.task.error_clip.x, params_.task.error_clip.y, params_.task.error_clip.z,
+        params_.task.error_clip.rx, params_.task.error_clip.ry, params_.task.error_clip.rz;
+    }
     error = error.cwiseMax(-max_delta_).cwiseMin(max_delta_);
   }
 
@@ -152,6 +166,11 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
       data_.Minv.transpose().triangularView<Eigen::StrictlyLower>();
     Mx_inv = J * data_.Minv * J.transpose();
     Mx = pseudo_inverse(Mx_inv, params_.operational_space_regularization);
+  }
+
+  if (use_topic_damping_ratio_) {
+    // Damping from per-axis ratios on the current stiffness and effective mass (J is in the controller's frame).
+    update_damping_from_ratio_();
   }
 
   if (params_.nullspace.projector_type == "dynamic") {
@@ -353,6 +372,22 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
   nullspace_stiffness = Eigen::MatrixXd::Zero(model_.nv, model_.nv);
   nullspace_damping = Eigen::MatrixXd::Zero(model_.nv, model_.nv);
 
+  // Damping-ratio rule: joint armature (reflected rotor inertia) that the URDF does not carry.
+  joint_armature_ = Eigen::VectorXd::Zero(model_.nv);
+  for (size_t i = 0; i < params_.joints.size(); ++i) {
+    const auto & joint = params_.joints.at(i);
+    const auto joint_id = model_.getJointId(joint);
+    const auto idx_v = model_.joints[joint_id].idx_v();
+    joint_armature_[idx_v] = params_.variable_damping_ratio.joint_armature.joints_map.at(joint).value;
+  }
+  M_arm_ = Eigen::MatrixXd::Zero(model_.nv, model_.nv);
+  M_arm_llt_ = Eigen::LLT<Eigen::MatrixXd>(model_.nv);
+  Minv_Jt_ = Eigen::MatrixXd::Zero(model_.nv, 6);
+  effective_mass_.setOnes();
+  topic_damping_ratio_.setOnes();
+  topic_error_clip_.setZero();
+  damping_guard_scale_ = 1.0;
+
   setStiffnessAndDamping();
 
   new_target_pose_ = false;
@@ -360,6 +395,10 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
   new_target_wrench_ = false;
   new_target_stiffness_ = false;
   use_topic_stiffness_ = false;
+  new_target_damping_ratio_ = false;
+  use_topic_damping_ratio_ = false;
+  new_target_error_clip_ = false;
+  use_topic_error_clip_ = false;
 
   multiple_publishers_detected_ = false;
   max_allowed_publishers_ = 1;
@@ -445,6 +484,47 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
 
   RCLCPP_INFO(get_node()->get_logger(), "Variable stiffness topic: %s",
     params_.variable_stiffness.topic.c_str());
+
+  const auto damping_ratio_topic = params_.variable_damping_ratio.topic.empty()
+    ? std::string("target_damping_ratio") : params_.variable_damping_ratio.topic;
+  auto target_damping_ratio_callback =
+    [this, damping_ratio_topic](const std::shared_ptr<std_msgs::msg::Float64MultiArray> msg) -> void {
+    if (!check_topic_publisher_count(damping_ratio_topic)) {
+      RCLCPP_WARN_THROTTLE(
+        get_node()->get_logger(),
+        *get_node()->get_clock(),
+        1000,
+        "Ignoring message on '%s' due to multiple publishers detected!",
+        damping_ratio_topic.c_str());
+      return;
+    }
+    target_damping_ratio_buffer_.writeFromNonRT(msg);
+    new_target_damping_ratio_ = true;
+  };
+  damping_ratio_sub_ = get_node()->create_subscription<std_msgs::msg::Float64MultiArray>(
+    damping_ratio_topic, rclcpp::QoS(1), target_damping_ratio_callback);
+
+  const auto error_clip_topic = params_.variable_error_clip.topic.empty()
+    ? std::string("target_error_clip") : params_.variable_error_clip.topic;
+  auto target_error_clip_callback =
+    [this, error_clip_topic](const std::shared_ptr<std_msgs::msg::Float64MultiArray> msg) -> void {
+    if (!check_topic_publisher_count(error_clip_topic)) {
+      RCLCPP_WARN_THROTTLE(
+        get_node()->get_logger(),
+        *get_node()->get_clock(),
+        1000,
+        "Ignoring message on '%s' due to multiple publishers detected!",
+        error_clip_topic.c_str());
+      return;
+    }
+    target_error_clip_buffer_.writeFromNonRT(msg);
+    new_target_error_clip_ = true;
+  };
+  error_clip_sub_ = get_node()->create_subscription<std_msgs::msg::Float64MultiArray>(
+    error_clip_topic, rclcpp::QoS(1), target_error_clip_callback);
+
+  RCLCPP_INFO(get_node()->get_logger(), "Damping ratio topic: %s, error clip topic: %s",
+    damping_ratio_topic.c_str(), error_clip_topic.c_str());
 
   // Initialize all control vectors with appropriate dimensions
   tau_task = Eigen::VectorXd::Zero(model_.nv);
@@ -689,6 +769,151 @@ void CartesianController::parse_target_stiffness_() {
   RCLCPP_INFO_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 100,
     "Variable stiffness received: [%.1f, %.1f, %.1f, %.1f, %.1f, %.1f]",
     vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]);
+}
+
+void CartesianController::parse_target_damping_ratio_() {
+  auto msg = *target_damping_ratio_buffer_.readFromRT();
+  if (msg->data.size() != 6) {
+    RCLCPP_WARN_THROTTLE(
+      get_node()->get_logger(), *get_node()->get_clock(), 1000,
+      "Damping ratio message must have exactly 6 elements, got %zu. Ignoring.", msg->data.size());
+    return;
+  }
+  for (const double v : msg->data) {
+    if (!std::isfinite(v)) {
+      RCLCPP_WARN_THROTTLE(
+        get_node()->get_logger(), *get_node()->get_clock(), 1000,
+        "Damping ratio message contains NaN/Inf. Ignoring.");
+      return;
+    }
+  }
+  const double lo = params_.variable_damping_ratio.min;
+  const double hi = std::max(params_.variable_damping_ratio.max, lo);
+  for (int i = 0; i < 6; ++i) {
+    double v = msg->data[i];
+    if (v < lo || v > hi) {
+      RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+        "Damping ratio[%d]=%.3f out of [%.2f, %.2f], clamping.", i, v, lo, hi);
+      v = std::clamp(v, lo, hi);
+    }
+    topic_damping_ratio_[i] = v;
+  }
+  if (!use_topic_damping_ratio_) {
+    RCLCPP_INFO(get_node()->get_logger(),
+      "First damping ratio received: [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f]; damping now follows "
+      "2 ratio sqrt(k m) on the effective mass.",
+      topic_damping_ratio_[0], topic_damping_ratio_[1], topic_damping_ratio_[2],
+      topic_damping_ratio_[3], topic_damping_ratio_[4], topic_damping_ratio_[5]);
+  }
+  use_topic_damping_ratio_ = true;
+}
+
+void CartesianController::parse_target_error_clip_() {
+  auto msg = *target_error_clip_buffer_.readFromRT();
+  if (msg->data.size() != 6) {
+    RCLCPP_WARN_THROTTLE(
+      get_node()->get_logger(), *get_node()->get_clock(), 1000,
+      "Error clip message must have exactly 6 elements, got %zu. Ignoring.", msg->data.size());
+    return;
+  }
+  for (const double v : msg->data) {
+    if (!std::isfinite(v)) {
+      RCLCPP_WARN_THROTTLE(
+        get_node()->get_logger(), *get_node()->get_clock(), 1000,
+        "Error clip message contains NaN/Inf. Ignoring.");
+      return;
+    }
+  }
+  for (int i = 0; i < 6; ++i) {
+    const double hi = i < 3 ? params_.variable_error_clip.max_translational
+                            : params_.variable_error_clip.max_rotational;
+    double v = msg->data[i];
+    if (v < 0.0 || v > hi) {
+      RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+        "Error clip[%d]=%.4f out of [0, %.3f], clamping.", i, v, hi);
+      v = std::clamp(v, 0.0, hi);
+    }
+    topic_error_clip_[i] = v;
+  }
+  if (!use_topic_error_clip_) {
+    RCLCPP_INFO(get_node()->get_logger(),
+      "First error clip received: [%.4f, %.4f, %.4f, %.4f, %.4f, %.4f]; it replaces task.error_clip.",
+      topic_error_clip_[0], topic_error_clip_[1], topic_error_clip_[2],
+      topic_error_clip_[3], topic_error_clip_[4], topic_error_clip_[5]);
+  }
+  use_topic_error_clip_ = true;
+}
+
+void CartesianController::update_damping_from_ratio_() {
+  const auto & p = params_.variable_damping_ratio;
+  Eigen::Matrix<double, 6, 6> Lambda_inv = Eigen::Matrix<double, 6, 6>::Identity();
+
+  if (params_.use_operational_space) {
+    // tau = J^T Mx (K e - D v): the closed loop already has unit mass on every axis.
+    effective_mass_.setOnes();
+  } else {
+    // Joint-space inertia from the URDF plus the armature it does not carry, then the operational-space
+    // inertia Lambda = (J M^-1 J^T)^-1 in the frame J is expressed in (the tool's with use_local_jacobian).
+    pinocchio::crba(model_, data_, q_pin);
+    M_arm_ = data_.M;
+    M_arm_.triangularView<Eigen::StrictlyLower>() = M_arm_.transpose().triangularView<Eigen::StrictlyLower>();
+    M_arm_.diagonal() += joint_armature_;
+    M_arm_llt_.compute(M_arm_);
+    if (M_arm_llt_.info() == Eigen::Success && J.allFinite()) {
+      Minv_Jt_ = M_arm_llt_.solve(J.transpose());
+      Lambda_inv = J * Minv_Jt_;
+      // Damped inverse: bounded near singular configurations; the floor and ceiling below bound it again.
+      const Eigen::MatrixXd Lambda = pseudo_inverse(Lambda_inv, params_.operational_space_regularization);
+      for (int i = 0; i < 6; ++i) {
+        const double lo = i < 3 ? p.min_mass : p.min_inertia;
+        const double hi = std::max(i < 3 ? p.max_mass : p.max_inertia, lo);
+        const double m = Lambda(i, i);
+        if (std::isfinite(m)) {
+          effective_mass_[i] = std::clamp(m, lo, hi);
+        }
+        // otherwise keep last cycle's value
+      }
+    } else {
+      RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+        "Mass matrix factorisation failed; keeping the previous effective masses for the damping.");
+    }
+  }
+
+  Eigen::Matrix<double, 6, 1> d;
+  for (int i = 0; i < 6; ++i) {
+    const double k = std::max(stiffness(i, i), 0.0);
+    d[i] = 2.0 * topic_damping_ratio_[i] * std::sqrt(k * effective_mass_[i]);
+  }
+
+  // Sampled-damping guard: the damper alone gives a joint-space update dq <- (I - dt M^-1 J^T D J) dq per cycle;
+  // dt lambda_max(M^-1 J^T D J) = dt lambda_max(D^1/2 Lambda^-1 D^1/2) must stay well below the instability.
+  damping_guard_scale_ = 1.0;
+  const unsigned int rate = get_update_rate();
+  if (p.max_damping_step > 0.0 && rate > 0 && !params_.use_operational_space) {
+    const double dt = 1.0 / static_cast<double>(rate);
+    const Eigen::Matrix<double, 6, 1> s = d.cwiseSqrt();
+    const Eigen::Matrix<double, 6, 6> A = s.asDiagonal() * Lambda_inv * s.asDiagonal();
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> es(A, Eigen::EigenvaluesOnly);
+    const double step = dt * es.eigenvalues().maxCoeff();
+    if (std::isfinite(step) && step > p.max_damping_step) {
+      damping_guard_scale_ = p.max_damping_step / step;
+      d *= damping_guard_scale_;
+    }
+  }
+
+  damping.diagonal() = d;
+
+  RCLCPP_INFO_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 2000,
+    "Damping ratio rule: ratio [%.2f %.2f %.2f %.2f %.2f %.2f], k [%.1f %.1f %.1f %.2f %.2f %.2f], "
+    "m [%.3f %.3f %.3f %.4f %.4f %.4f], d [%.2f %.2f %.2f %.3f %.3f %.3f], guard %.3f, "
+    "clip [%.4f %.4f %.4f %.3f %.3f %.3f]",
+    topic_damping_ratio_[0], topic_damping_ratio_[1], topic_damping_ratio_[2],
+    topic_damping_ratio_[3], topic_damping_ratio_[4], topic_damping_ratio_[5],
+    stiffness(0, 0), stiffness(1, 1), stiffness(2, 2), stiffness(3, 3), stiffness(4, 4), stiffness(5, 5),
+    effective_mass_[0], effective_mass_[1], effective_mass_[2],
+    effective_mass_[3], effective_mass_[4], effective_mass_[5],
+    d[0], d[1], d[2], d[3], d[4], d[5], damping_guard_scale_,
+    max_delta_[0], max_delta_[1], max_delta_[2], max_delta_[3], max_delta_[4], max_delta_[5]);
 }
 
 void CartesianController::log_debug_info(const rclcpp::Time & time) {

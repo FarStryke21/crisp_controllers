@@ -10,6 +10,7 @@
 #include <unordered_set>
 
 #include <Eigen/Dense>  // NOLINT(build/include_order)
+#include <Eigen/Cholesky>  // NOLINT(build/include_order)
 
 #include <controller_interface/controller_interface.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -105,6 +106,10 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr wrench_sub_;
   /** @brief Subscription for variable stiffness messages */
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr stiffness_sub_;
+  /** @brief Subscription for per-axis damping ratio messages */
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr damping_ratio_sub_;
+  /** @brief Subscription for per-axis error clip messages */
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr error_clip_sub_;
 
   /** @brief Flag to indicate if multiple publishers detected */
   bool multiple_publishers_detected_;
@@ -143,11 +148,32 @@ private:
    */
   void parse_target_stiffness_();
 
+  /**
+   * @brief Reads the per-axis damping ratios in the realtime loop from the buffer (clamped to [min, max]).
+   */
+  void parse_target_damping_ratio_();
+
+  /**
+   * @brief Reads the per-axis error clip in the realtime loop from the buffer (clamped to [0, max]).
+   */
+  void parse_target_error_clip_();
+
+  /**
+   * @brief While damping ratios are in use: damping_i = 2 ratio_i sqrt(k_i m_i), m_i the clamped diagonal of the
+   * operational-space inertia (J M^-1 J^T)^-1 at the current configuration (J must be up to date), then the
+   * sampled-damping guard. Overwrites the diagonal of the damping matrix.
+   */
+  void update_damping_from_ratio_();
+
   bool new_target_pose_;
   bool new_target_joint_;
   bool new_target_wrench_;
   bool new_target_stiffness_ = false;
   bool use_topic_stiffness_ = false;
+  bool new_target_damping_ratio_ = false;
+  bool use_topic_damping_ratio_ = false;
+  bool new_target_error_clip_ = false;
+  bool use_topic_error_clip_ = false;
 
   realtime_tools::RealtimeBuffer<std::shared_ptr<geometry_msgs::msg::PoseStamped>>
     target_pose_buffer_;
@@ -160,6 +186,12 @@ private:
 
   realtime_tools::RealtimeBuffer<std::shared_ptr<std_msgs::msg::Float64MultiArray>>
     target_stiffness_buffer_;
+
+  realtime_tools::RealtimeBuffer<std::shared_ptr<std_msgs::msg::Float64MultiArray>>
+    target_damping_ratio_buffer_;
+
+  realtime_tools::RealtimeBuffer<std::shared_ptr<std_msgs::msg::Float64MultiArray>>
+    target_error_clip_buffer_;
 
   /** @brief Target position in Cartesian space */
   Eigen::Vector3d target_position_;
@@ -191,6 +223,22 @@ private:
   Eigen::MatrixXd damping = Eigen::MatrixXd::Zero(6, 6);
   /** @brief Topic-provided stiffness matrix (6x6 diagonal) */
   Eigen::Matrix<double, 6, 6> topic_stiffness_ = Eigen::Matrix<double, 6, 6>::Zero();
+  /** @brief Topic-provided damping ratios [x, y, z, rx, ry, rz] */
+  Eigen::Matrix<double, 6, 1> topic_damping_ratio_ = Eigen::Matrix<double, 6, 1>::Ones();
+  /** @brief Topic-provided error clip [x, y, z, rx, ry, rz] (m, rad) */
+  Eigen::Matrix<double, 6, 1> topic_error_clip_ = Eigen::Matrix<double, 6, 1>::Zero();
+  /** @brief Clamped diagonal of the operational-space inertia used by the damping-ratio rule */
+  Eigen::Matrix<double, 6, 1> effective_mass_ = Eigen::Matrix<double, 6, 1>::Ones();
+  /** @brief Scale the sampled-damping guard applied last cycle (1 = not active) */
+  double damping_guard_scale_ = 1.0;
+  /** @brief Joint armature added to the URDF mass matrix for the damping-ratio rule */
+  Eigen::VectorXd joint_armature_;
+  /** @brief Mass matrix with armature (damping-ratio rule) */
+  Eigen::MatrixXd M_arm_;
+  /** @brief Cholesky factor of M_arm_ */
+  Eigen::LLT<Eigen::MatrixXd> M_arm_llt_;
+  /** @brief M_arm^-1 J^T (nv x 6) */
+  Eigen::MatrixXd Minv_Jt_;
 
   /** @brief Nullspace stiffness matrix for posture control */
   Eigen::MatrixXd nullspace_stiffness;
