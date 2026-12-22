@@ -207,6 +207,10 @@ cartesian_controller:
       type: string
       default_value: "target_wrench"
       description: "Topic name for target wrench commands."
+    target_twist:
+      type: string
+      default_value: "target_twist"
+      description: "Topic name for the target twist (use_target_twist)."
 
   log:
     enabled:
@@ -424,6 +428,26 @@ cartesian_controller:
       description: "Largest accepted rotational clip [rad]; topic values are clamped to [0, this]."
       validation:
         bounds<>: [0.0, 3.2]
+
+  use_target_twist:
+    type: bool
+    default_value: false
+    read_only: true
+    description: "Velocity error in the damping (default false: no subscription, F = K clip(e) - D v, unchanged). With true, F = K clip(e) + D (twist_feedforward v_d - v), v_d the velocity of the pose target on topics.target_twist (geometry_msgs/TwistStamped in the base frame: the velocity of the end effector frame's origin, and the angular velocity), passed through filter.target_pose as the pose target is, so that it stays the derivative of the filtered target. The spring and the v_d term together are limited per clip axis so that the largest force is the clipped spring's; see include/crisp_controllers/utils/target_twist.hpp. Needs limit_error: without a clip there is no bound, and the controller refuses to configure (switched off while running, the v_d term is left out). Read only: set at configure."
+
+  twist_feedforward:
+    type: double
+    default_value: 0.7
+    description: "The share of the target's velocity in the velocity error (use_target_twist): 0 is the plain law, 1 the full velocity error (no steady lag behind a moving target)."
+    validation:
+      bounds<>: [0.0, 1.0]
+
+  target_twist_timeout:
+    type: double
+    default_value: 0.1
+    description: "A target twist older than this [s] counts as zero (use_target_twist)."
+    validation:
+      gt<>: [0.0]
 
   use_task_frame:
     type: bool

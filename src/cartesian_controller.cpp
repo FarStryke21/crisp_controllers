@@ -96,6 +96,9 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     parse_target_error_clip_();
     new_target_error_clip_ = false;
   }
+  if (params_.use_target_twist) {
+    update_desired_twist_(time);
+  }
 
   pinocchio::forwardKinematics(model_, data_, q_pin, dq);
   pinocchio::updateFramePlacements(model_, data_);
@@ -208,12 +211,21 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     return controller_interface::return_type::ERROR;
   }
 
-  if (task_frame_rotated_) {
-    // The six stiffness, damping and clip values along and about the task axes; the wrench back in the law's frame.
+  const bool velocity_error = params_.use_target_twist && params_.limit_error;
+  if (task_frame_rotated_ || velocity_error) {
+    // The six stiffness, damping and clip values along and about the task axes (the law's own while the task frame is
+    // off or the identity); the wrench back in the law's frame.
     const task_frame::Vector6d twist = J * dq;
-    task_wrench_ = task_frame::impedance_wrench(
-      task_frame_R_, error, params_.limit_error, max_delta_, stiffness.diagonal(), damping.diagonal(), twist,
-      &task_error_);
+    if (velocity_error) {
+      const task_frame::Vector6d feedforward = params_.twist_feedforward *
+        target_twist::in_law_frame(desired_twist_, params_.use_local_jacobian, end_effector_pose.rotation());
+      task_wrench_ = target_twist::impedance_wrench(
+        task_frame_R_, error, max_delta_, stiffness.diagonal(), damping.diagonal(), twist, feedforward, &task_error_);
+    } else {
+      task_wrench_ = task_frame::impedance_wrench(
+        task_frame_R_, error, params_.limit_error, max_delta_, stiffness.diagonal(), damping.diagonal(), twist,
+        &task_error_);
+    }
     if (params_.use_operational_space) {
       tau_task << J.transpose() * Mx * task_wrench_;
     } else {
@@ -592,6 +604,42 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
     RCLCPP_INFO(get_node()->get_logger(), "Task frame OFF (use_task_frame false): the plain law");
   }
 
+  new_target_twist_ = false;
+  target_twist_.setZero();
+  target_twist_time_.reset();
+  desired_twist_.setZero();
+  if (params_.use_target_twist) {
+    if (!params_.limit_error) {
+      RCLCPP_ERROR(get_node()->get_logger(),
+        "use_target_twist needs limit_error: the force bound of the target twist is the clipped spring's.");
+      return CallbackReturn::ERROR;
+    }
+    const auto target_twist_topic =
+      params_.topics.target_twist.empty() ? std::string("target_twist") : params_.topics.target_twist;
+    auto target_twist_callback =
+      [this, target_twist_topic](const std::shared_ptr<geometry_msgs::msg::TwistStamped> msg) -> void {
+      if (!check_topic_publisher_count(target_twist_topic)) {
+        RCLCPP_WARN_THROTTLE(
+          get_node()->get_logger(),
+          *get_node()->get_clock(),
+          1000,
+          "Ignoring message on '%s' due to multiple publishers detected!",
+          target_twist_topic.c_str());
+        return;
+      }
+      target_twist_buffer_.writeFromNonRT(msg);
+      new_target_twist_ = true;
+    };
+    twist_sub_ = get_node()->create_subscription<geometry_msgs::msg::TwistStamped>(
+      target_twist_topic, rclcpp::QoS(1), target_twist_callback);
+    RCLCPP_INFO(get_node()->get_logger(),
+      "Target twist ON: topic %s (base frame), feed-forward %.2f, zero after %.3f s without a message",
+      target_twist_topic.c_str(), params_.twist_feedforward, params_.target_twist_timeout);
+  } else {
+    twist_sub_.reset();
+    RCLCPP_INFO(get_node()->get_logger(), "Target twist OFF (use_target_twist false): the damping acts on the arm's velocity");
+  }
+
   // Initialize all control vectors with appropriate dimensions
   tau_task = Eigen::VectorXd::Zero(model_.nv);
   tau_joint_limits = Eigen::VectorXd::Zero(model_.nv);
@@ -758,6 +806,10 @@ CartesianController::on_activate(const rclcpp_lifecycle::State & /*previous_stat
   target_orientation_ = Eigen::Quaterniond(end_effector_pose.rotation());
   desired_position_ = target_position_;
   desired_orientation_ = target_orientation_;
+  new_target_twist_ = false;
+  target_twist_.setZero();
+  target_twist_time_.reset();
+  desired_twist_.setZero();
 
   RCLCPP_INFO(get_node()->get_logger(), "Controller activated.");
   return CallbackReturn::SUCCESS;
@@ -938,6 +990,27 @@ void CartesianController::parse_target_task_frame_() {
   }
   task_frame_received_ = true;
   task_frame_state_.command(ref, q);
+}
+
+void CartesianController::update_desired_twist_(const rclcpp::Time & time) {
+  if (new_target_twist_.exchange(false)) {
+    const auto msg = *target_twist_buffer_.readFromRT();
+    const auto & t = msg->twist;
+    task_frame::Vector6d twist;
+    twist << t.linear.x, t.linear.y, t.linear.z, t.angular.x, t.angular.y, t.angular.z;
+    if (twist.allFinite()) {
+      target_twist_ = twist;
+      target_twist_time_ = time;
+    } else {
+      RCLCPP_WARN_THROTTLE(
+        get_node()->get_logger(), *get_node()->get_clock(), 1000, "Target twist contains NaN/Inf. Ignoring.");
+    }
+  }
+  if (target_twist_time_ && (time - *target_twist_time_).seconds() > params_.target_twist_timeout) {
+    target_twist_.setZero();
+    target_twist_time_.reset();
+  }
+  desired_twist_ = exponential_moving_average(desired_twist_, target_twist_, params_.filter.target_pose);
 }
 
 void CartesianController::update_damping_from_ratio_() {

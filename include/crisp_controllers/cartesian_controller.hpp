@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -16,6 +17,7 @@
 #include <controller_interface/controller_interface.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/quaternion_stamped.hpp>
+#include <geometry_msgs/msg/twist_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
@@ -23,6 +25,7 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include <crisp_controllers/utils/ros2_version.hpp>
+#include <crisp_controllers/utils/target_twist.hpp>
 #include <crisp_controllers/utils/task_frame.hpp>
 
 #if ROS2_VERSION_ABOVE_HUMBLE
@@ -115,6 +118,8 @@ private:
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr error_clip_sub_;
   /** @brief Subscription for the task frame (created only with use_task_frame) */
   rclcpp::Subscription<geometry_msgs::msg::QuaternionStamped>::SharedPtr task_frame_sub_;
+  /** @brief Subscription for the target twist (created only with use_target_twist) */
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr twist_sub_;
 
   /** @brief Flag to indicate if multiple publishers detected */
   bool multiple_publishers_detected_;
@@ -176,6 +181,12 @@ private:
    */
   void parse_target_task_frame_();
 
+  /**
+   * @brief The target twist for this cycle (use_target_twist): the last message, zero once it is older than
+   * target_twist_timeout, through the pose target's filter. A non-finite message is refused.
+   */
+  void update_desired_twist_(const rclcpp::Time & time);
+
   bool new_target_pose_;
   bool new_target_joint_;
   bool new_target_wrench_;
@@ -217,7 +228,15 @@ private:
   bool task_frame_rotated_ = false;
   /** @brief The clipped error along the task axes (task-frame law only) */
   task_frame::Vector6d task_error_ = task_frame::Vector6d::Zero();
-  /** @brief The impedance wrench in the law's frame (task-frame law only) */
+  realtime_tools::RealtimeBuffer<std::shared_ptr<geometry_msgs::msg::TwistStamped>> target_twist_buffer_;
+  std::atomic<bool> new_target_twist_{false};
+  /** @brief The last target twist, base frame, zero when stale (use_target_twist) */
+  task_frame::Vector6d target_twist_ = task_frame::Vector6d::Zero();
+  /** @brief The cycle target_twist_ was read on; empty when there is none or it went stale */
+  std::optional<rclcpp::Time> target_twist_time_;
+  /** @brief target_twist_ filtered as the pose target is: the derivative of the desired pose */
+  task_frame::Vector6d desired_twist_ = task_frame::Vector6d::Zero();
+  /** @brief The impedance wrench in the law's frame (task-frame law or target twist) */
   task_frame::Vector6d task_wrench_ = task_frame::Vector6d::Zero();
 
   /** @brief Target position in Cartesian space */
