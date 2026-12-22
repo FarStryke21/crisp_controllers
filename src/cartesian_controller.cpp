@@ -219,8 +219,11 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     if (velocity_error) {
       const task_frame::Vector6d feedforward = params_.twist_feedforward *
         target_twist::in_law_frame(desired_twist_, params_.use_local_jacobian, end_effector_pose.rotation());
+      const auto & clip = params_.task.error_clip;
+      task_frame::Vector6d configured_clip;
+      configured_clip << clip.x, clip.y, clip.z, clip.rx, clip.ry, clip.rz;
       task_wrench_ = target_twist::impedance_wrench(
-        task_frame_R_, error, max_delta_, stiffness.diagonal(), damping.diagonal(), twist, feedforward, &task_error_);
+        task_frame_R_, error, max_delta_, configured_clip, stiffness.diagonal(), damping.diagonal(), twist, feedforward, &task_error_);
     } else {
       task_wrench_ = task_frame::impedance_wrench(
         task_frame_R_, error, params_.limit_error, max_delta_, stiffness.diagonal(), damping.diagonal(), twist,

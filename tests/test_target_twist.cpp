@@ -17,7 +17,7 @@ namespace {
 
 struct Draw {
   Eigen::Matrix3d R;
-  Vector6d e, clip, k, d, v, vd;
+  Vector6d e, clip, clip0, k, d, v, vd;
 };
 
 Draw draw(std::mt19937 & gen) {
@@ -27,6 +27,7 @@ Draw draw(std::mt19937 & gen) {
   for (int i = 0; i < 6; ++i) {
     s.e[i] = 0.1 * u(gen);
     s.clip[i] = 0.0175 + 0.0125 * u(gen);  // 5 mm (a lowered clip) to 30 mm
+    s.clip0[i] = 0.02 + 0.01 * u(gen);
     s.k[i] = 375.0 + 225.0 * u(gen);
     s.d[i] = 200.0 + 180.0 * u(gen);
     s.v[i] = 0.3 * u(gen);
@@ -41,7 +42,7 @@ struct Axis {
   double x = 0.0, v = 0.0;
   double wrench(double xd, double vd) const {
     const Vector6d w = tt::impedance_wrench(
-      Eigen::Matrix3d::Identity(), Vector6d::Constant(xd - x), Vector6d::Constant(clip), Vector6d::Constant(k),
+      Eigen::Matrix3d::Identity(), Vector6d::Constant(xd - x), Vector6d::Constant(clip), Vector6d::Constant(0.03), Vector6d::Constant(k),
       Vector6d::Constant(d), Vector6d::Constant(v), Vector6d::Constant(gain * vd));
     return w[0];
   }
@@ -75,7 +76,7 @@ TEST(TargetTwist, NoTargetTwistIsThePlainLawBitForBit) {
   for (int n = 0; n < 500; ++n) {
     const Draw s = draw(gen);
     const Eigen::Matrix3d R = n % 2 ? s.R : Eigen::Matrix3d(Eigen::Matrix3d::Identity());
-    const Vector6d with = tt::impedance_wrench(R, s.e, s.clip, s.k, s.d, s.v, Vector6d::Zero());
+    const Vector6d with = tt::impedance_wrench(R, s.e, s.clip, s.clip0, s.k, s.d, s.v, Vector6d::Zero());
     const Vector6d without = tf::impedance_wrench(R, s.e, true, s.clip, s.k, s.d, s.v);
     for (int i = 0; i < 6; ++i) {
       EXPECT_EQ(with[i], without[i]) << "draw " << n << " axis " << i;
@@ -92,7 +93,7 @@ TEST(TargetTwist, ForceNeverAboveThePlainLawsMaximum) {
       s.v.setZero();  // blocked
     }
     const Vector6d w =
-      tf::to_task(s.R, tt::impedance_wrench(s.R, s.e, s.clip, s.k, s.d, s.v, s.vd));
+      tf::to_task(s.R, tt::impedance_wrench(s.R, s.e, s.clip, s.clip0, s.k, s.d, s.v, s.vd));
     const Vector6d v = tf::to_task(s.R, s.v);
     for (int i = 0; i < 6; ++i) {
       const double box = s.k[i] * s.clip[i];
@@ -135,6 +136,26 @@ TEST(TargetTwist, FollowsPastTheSpringsSpeedCeiling) {
   EXPECT_GT(steady_error(1.0, 0.0, v), 0.2);  // the plain law falls behind without end
   EXPECT_NEAR(steady_error(1.0, 0.7, v), 0.3 * v * axis(1.0, 0.0).d / 600.0, 1e-5);
   EXPECT_NEAR(steady_error(1.0, 1.0, v), 0.0, 1e-5);
+}
+
+TEST(TargetTwist, ALoweredClipSlowsTheArmToThePlainLawsSpeed) {
+  const Vector6d full = Vector6d::Constant(0.03);
+  EXPECT_EQ(tt::clip_share(full, full), Vector6d::Ones());
+  EXPECT_EQ(tt::clip_share(2.0 * full, full), Vector6d::Ones());  // a raised clip adds nothing
+  EXPECT_NEAR(tt::clip_share(full / 6.0, full)[0], 1.0 / 36.0, 1e-12);
+  EXPECT_EQ(tt::clip_share(full, Vector6d::Zero()), Vector6d::Zero());
+
+  // Free motion behind a target at 50 mm/s with the force cap's 5 mm clip: 3 N / 184 N s/m = 16 mm/s without the term.
+  for (const double gain : {0.0, 0.7}) {
+    Axis a = axis(1.0, gain);
+    a.clip = 0.005;
+    double xd = 0.0;
+    for (int n = 0; n < 400 * 4; ++n) {
+      xd += 0.05 / 400.0;
+      a.step(xd, 0.05);
+    }
+    EXPECT_LE(a.v, 1.07 * 600.0 * 0.005 / a.d);
+  }
 }
 
 TEST(TargetTwist, BaseTwistInTheLawsFrame) {
