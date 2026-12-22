@@ -129,6 +129,24 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     return controller_interface::return_type::OK;
   }
 
+  // Task frame (use_task_frame; utils/task_frame.hpp for the conventions and a worked example). The frame in use
+  // follows the last valid command at no more than task_frame.max_rate; a base-referenced frame is re-expressed in
+  // the law's frame from the current end effector orientation every cycle, so it stays put in the base while the
+  // hand turns. While R_LT is exactly the identity (no command yet, or "tool" and identity) the plain law below runs.
+  task_frame_rotated_ = false;
+  if (params_.use_task_frame) {
+    if (new_target_task_frame_.exchange(false)) {
+      parse_target_task_frame_();
+    }
+    const unsigned int tf_rate = get_update_rate();
+    const double tf_dt = tf_rate > 0 ? 1.0 / static_cast<double>(tf_rate) : 0.0;
+    const Eigen::Matrix3d R_base_tool = end_effector_pose.rotation();
+    task_frame_state_.step(params_.task_frame.max_rate * tf_dt, Eigen::Quaterniond(R_base_tool));
+    task_frame_R_ = task_frame::task_axes_in_law_frame(
+      task_frame_state_.q, task_frame_state_.ref, params_.use_local_jacobian, R_base_tool);
+    task_frame_rotated_ = !task_frame::is_identity(task_frame_R_);
+  }
+
   // We consider translation and rotation separately to avoid unatural screw
   // motions
   if (params_.use_local_jacobian) {
@@ -150,7 +168,10 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
       max_delta_ << params_.task.error_clip.x, params_.task.error_clip.y, params_.task.error_clip.z,
         params_.task.error_clip.rx, params_.task.error_clip.ry, params_.task.error_clip.rz;
     }
-    error = error.cwiseMax(-max_delta_).cwiseMin(max_delta_);
+    if (!task_frame_rotated_) {
+      error = error.cwiseMax(-max_delta_).cwiseMin(max_delta_);
+    }
+    // Task-frame law: the error is clipped along the task axes below (task_frame::impedance_wrench).
   }
 
   J.setZero();
@@ -187,7 +208,18 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     return controller_interface::return_type::ERROR;
   }
 
-  if (params_.use_operational_space) {
+  if (task_frame_rotated_) {
+    // The six stiffness, damping and clip values along and about the task axes; the wrench back in the law's frame.
+    const task_frame::Vector6d twist = J * dq;
+    task_wrench_ = task_frame::impedance_wrench(
+      task_frame_R_, error, params_.limit_error, max_delta_, stiffness.diagonal(), damping.diagonal(), twist,
+      &task_error_);
+    if (params_.use_operational_space) {
+      tau_task << J.transpose() * Mx * task_wrench_;
+    } else {
+      tau_task << J.transpose() * task_wrench_;
+    }
+  } else if (params_.use_operational_space) {
     tau_task << J.transpose() * Mx * (stiffness * error - damping * (J * dq));
   } else {
     tau_task << J.transpose() * (stiffness * error - damping * (J * dq));
@@ -399,6 +431,13 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
   use_topic_damping_ratio_ = false;
   new_target_error_clip_ = false;
   use_topic_error_clip_ = false;
+  new_target_task_frame_ = false;
+  task_frame_received_ = false;
+  task_frame_state_.reset();
+  task_frame_R_.setIdentity();
+  task_frame_rotated_ = false;
+  task_error_.setZero();
+  task_wrench_.setZero();
 
   multiple_publishers_detected_ = false;
   max_allowed_publishers_ = 1;
@@ -525,6 +564,33 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
 
   RCLCPP_INFO(get_node()->get_logger(), "Damping ratio topic: %s, error clip topic: %s",
     damping_ratio_topic.c_str(), error_clip_topic.c_str());
+
+  if (params_.use_task_frame) {
+    const auto task_frame_topic = params_.task_frame.topic.empty()
+      ? std::string("target_task_frame") : params_.task_frame.topic;
+    auto target_task_frame_callback =
+      [this, task_frame_topic](const std::shared_ptr<geometry_msgs::msg::QuaternionStamped> msg) -> void {
+      if (!check_topic_publisher_count(task_frame_topic)) {
+        RCLCPP_WARN_THROTTLE(
+          get_node()->get_logger(),
+          *get_node()->get_clock(),
+          1000,
+          "Ignoring message on '%s' due to multiple publishers detected!",
+          task_frame_topic.c_str());
+        return;
+      }
+      target_task_frame_buffer_.writeFromNonRT(msg);
+      new_target_task_frame_ = true;
+    };
+    task_frame_sub_ = get_node()->create_subscription<geometry_msgs::msg::QuaternionStamped>(
+      task_frame_topic, rclcpp::QoS(1), target_task_frame_callback);
+    RCLCPP_INFO(get_node()->get_logger(),
+      "Task frame ON: topic %s (frame_id base or tool), frame rate limit %.3f rad/s; identity in the tool until "
+      "the first valid message (the plain law)", task_frame_topic.c_str(), params_.task_frame.max_rate);
+  } else {
+    task_frame_sub_.reset();
+    RCLCPP_INFO(get_node()->get_logger(), "Task frame OFF (use_task_frame false): the plain law");
+  }
 
   // Initialize all control vectors with appropriate dimensions
   tau_task = Eigen::VectorXd::Zero(model_.nv);
@@ -844,6 +910,36 @@ void CartesianController::parse_target_error_clip_() {
   use_topic_error_clip_ = true;
 }
 
+void CartesianController::parse_target_task_frame_() {
+  auto msg = *target_task_frame_buffer_.readFromRT();
+  if (!msg) {
+    return;
+  }
+  task_frame::Reference ref;
+  if (!task_frame::parse_reference(msg->header.frame_id, ref)) {
+    RCLCPP_WARN_THROTTLE(
+      get_node()->get_logger(), *get_node()->get_clock(), 1000,
+      "Task frame refused: header.frame_id must be \"base\" or \"tool\"; keeping the last valid frame.");
+    return;
+  }
+  Eigen::Quaterniond q;
+  if (!task_frame::normalise_quaternion(
+        msg->quaternion.x, msg->quaternion.y, msg->quaternion.z, msg->quaternion.w, q)) {
+    RCLCPP_WARN_THROTTLE(
+      get_node()->get_logger(), *get_node()->get_clock(), 1000,
+      "Task frame refused: quaternion non-finite or of zero norm; keeping the last valid frame.");
+    return;
+  }
+  if (!task_frame_received_) {
+    RCLCPP_INFO(get_node()->get_logger(),
+      "First task frame received (%s, q xyzw [%.4f %.4f %.4f %.4f]); the frame in use follows it at %.3f rad/s.",
+      ref == task_frame::Reference::kBase ? "base" : "tool", q.x(), q.y(), q.z(), q.w(),
+      params_.task_frame.max_rate);
+  }
+  task_frame_received_ = true;
+  task_frame_state_.command(ref, q);
+}
+
 void CartesianController::update_damping_from_ratio_() {
   const auto & p = params_.variable_damping_ratio;
   Eigen::Matrix<double, 6, 6> Lambda_inv = Eigen::Matrix<double, 6, 6>::Identity();
@@ -864,10 +960,17 @@ void CartesianController::update_damping_from_ratio_() {
       Lambda_inv = J * Minv_Jt_;
       // Damped inverse: bounded near singular configurations; the floor and ceiling below bound it again.
       const Eigen::MatrixXd Lambda = pseudo_inverse(Lambda_inv, params_.operational_space_regularization);
+      task_frame::Matrix6d Lambda_task;
+      if (task_frame_rotated_) {
+        // Task-frame law: the effective mass along the task axes, diag(Rbar^T Lambda Rbar), and the guard's
+        // Lambda^-1 in the same axes (the damping matrix is diagonal there).
+        Lambda_task = task_frame::matrix_to_task(task_frame_R_, task_frame::Matrix6d(Lambda));
+        Lambda_inv = task_frame::matrix_to_task(task_frame_R_, Lambda_inv);
+      }
       for (int i = 0; i < 6; ++i) {
         const double lo = i < 3 ? p.min_mass : p.min_inertia;
         const double hi = std::max(i < 3 ? p.max_mass : p.max_inertia, lo);
-        const double m = Lambda(i, i);
+        const double m = task_frame_rotated_ ? Lambda_task(i, i) : Lambda(i, i);
         if (std::isfinite(m)) {
           effective_mass_[i] = std::clamp(m, lo, hi);
         }

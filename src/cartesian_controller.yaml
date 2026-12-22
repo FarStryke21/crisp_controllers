@@ -425,6 +425,25 @@ cartesian_controller:
       validation:
         bounds<>: [0.0, 3.2]
 
+  use_task_frame:
+    type: bool
+    default_value: false
+    read_only: true
+    description: "Task frame (default false: no subscription, the plain law runs every cycle, unchanged). With true, the six stiffness values, damping values or ratios and error clips are read along and about the axes of the frame commanded on task_frame.topic (geometry_msgs/QuaternionStamped; header.frame_id 'base' or 'tool'; the quaternion rotates that reference into the task frame): the error is rotated into the task frame, clipped there, multiplied by the stiffness there, damped there (a damping ratio on the effective mass along the task axes), and the wrench rotated back before J^T. A base-referenced frame is re-expressed in the law's frame from the current end effector orientation every cycle (it stays put while the hand turns). Until a first valid message, and whenever the frame in use is exactly the identity relative to the law's frame, the plain law runs. A refused message (other frame_id, non-finite or zero-norm quaternion) leaves the last valid frame; when messages stop the last frame is held, as the stiffness is. See include/crisp_controllers/utils/task_frame.hpp. Read only: set at configure."
+
+  task_frame:
+    topic:
+      type: string
+      default_value: "target_task_frame"
+      read_only: true
+      description: "Topic of the task frame command (use_task_frame). Only one publisher is accepted, as for the other command topics."
+    max_rate:
+      type: double
+      default_value: 1.0
+      description: "Largest rate [rad/s] at which the frame in use turns toward the command (a safety net: a commanded jump does not step the force). Under a standing error e a frame turning at omega changes the spring force at most at (k_max - k_min) omega |e| per second; 1 rad/s with the copilot's span 150 to 600 N/m equals the arbiter's stiffening limit of 450 N/m/s on the same error."
+      validation:
+        bounds<>: [0.01, 10.0]
+
   enable_introspection:
     type: bool
     default_value: false

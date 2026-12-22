@@ -5,6 +5,7 @@
  * @brief Cartesian controller implementation for robot manipulation (supports impedance and OSC)
  */
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -14,6 +15,7 @@
 
 #include <controller_interface/controller_interface.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/quaternion_stamped.hpp>
 #include <geometry_msgs/msg/wrench_stamped.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
@@ -21,6 +23,7 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include <crisp_controllers/utils/ros2_version.hpp>
+#include <crisp_controllers/utils/task_frame.hpp>
 
 #if ROS2_VERSION_ABOVE_HUMBLE
 #include <crisp_controllers/cartesian_controller_parameters.hpp>
@@ -110,6 +113,8 @@ private:
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr damping_ratio_sub_;
   /** @brief Subscription for per-axis error clip messages */
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr error_clip_sub_;
+  /** @brief Subscription for the task frame (created only with use_task_frame) */
+  rclcpp::Subscription<geometry_msgs::msg::QuaternionStamped>::SharedPtr task_frame_sub_;
 
   /** @brief Flag to indicate if multiple publishers detected */
   bool multiple_publishers_detected_;
@@ -165,6 +170,12 @@ private:
    */
   void update_damping_from_ratio_();
 
+  /**
+   * @brief Reads the task frame command in the realtime loop from the buffer: frame_id "base" or "tool", a finite
+   * quaternion of non-zero norm (normalised); anything else is refused and the last valid command is kept.
+   */
+  void parse_target_task_frame_();
+
   bool new_target_pose_;
   bool new_target_joint_;
   bool new_target_wrench_;
@@ -192,6 +203,22 @@ private:
 
   realtime_tools::RealtimeBuffer<std::shared_ptr<std_msgs::msg::Float64MultiArray>>
     target_error_clip_buffer_;
+
+  realtime_tools::RealtimeBuffer<std::shared_ptr<geometry_msgs::msg::QuaternionStamped>>
+    target_task_frame_buffer_;
+  std::atomic<bool> new_target_task_frame_{false};
+  /** @brief A valid task frame command has been received since configure */
+  bool task_frame_received_ = false;
+  /** @brief The commanded task frame and the rate-limited frame in use (use_task_frame) */
+  task_frame::TaskFrameState task_frame_state_;
+  /** @brief The task axes in the law's frame this cycle (R_LT; see utils/task_frame.hpp) */
+  Eigen::Matrix3d task_frame_R_ = Eigen::Matrix3d::Identity();
+  /** @brief This cycle runs the task-frame law (use_task_frame and R_LT not exactly the identity) */
+  bool task_frame_rotated_ = false;
+  /** @brief The clipped error along the task axes (task-frame law only) */
+  task_frame::Vector6d task_error_ = task_frame::Vector6d::Zero();
+  /** @brief The impedance wrench in the law's frame (task-frame law only) */
+  task_frame::Vector6d task_wrench_ = task_frame::Vector6d::Zero();
 
   /** @brief Target position in Cartesian space */
   Eigen::Vector3d target_position_;
