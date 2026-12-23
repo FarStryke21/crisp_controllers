@@ -15,6 +15,7 @@
 #include <Eigen/Cholesky>  // NOLINT(build/include_order)
 
 #include <controller_interface/controller_interface.hpp>
+#include <geometry_msgs/msg/accel_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/quaternion_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
@@ -120,6 +121,8 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::QuaternionStamped>::SharedPtr task_frame_sub_;
   /** @brief Subscription for the target twist (created only with use_target_twist) */
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr twist_sub_;
+  /** @brief Subscription for the target acceleration (created only with acceleration_feedforward above 0) */
+  rclcpp::Subscription<geometry_msgs::msg::AccelStamped>::SharedPtr acceleration_sub_;
 
   /** @brief Flag to indicate if multiple publishers detected */
   bool multiple_publishers_detected_;
@@ -169,9 +172,14 @@ private:
   void parse_target_error_clip_();
 
   /**
-   * @brief While damping ratios are in use: damping_i = 2 ratio_i sqrt(k_i m_i), m_i the clamped diagonal of the
-   * operational-space inertia (J M^-1 J^T)^-1 at the current configuration (J must be up to date), then the
-   * sampled-damping guard. Overwrites the diagonal of the damping matrix.
+   * @brief effective_mass_, the clamped diagonal of the operational-space inertia (J M^-1 J^T)^-1 at the current
+   * configuration along the axes the damping is read in (J and the task frame must be up to date), and Lambda_inv_.
+   */
+  void update_effective_mass_();
+
+  /**
+   * @brief While damping ratios are in use: damping_i = 2 ratio_i sqrt(k_i m_i), m_i from update_effective_mass_ this
+   * cycle, then the sampled-damping guard. Overwrites the diagonal of the damping matrix.
    */
   void update_damping_from_ratio_();
 
@@ -186,6 +194,9 @@ private:
    * target_twist_timeout, through the pose target's filter. A non-finite message is refused.
    */
   void update_desired_twist_(const rclcpp::Time & time);
+
+  /** @brief The target acceleration for this cycle (acceleration_feedforward), by the target twist's rules. */
+  void update_desired_acceleration_(const rclcpp::Time & time);
 
   bool new_target_pose_;
   bool new_target_joint_;
@@ -236,6 +247,14 @@ private:
   std::optional<rclcpp::Time> target_twist_time_;
   /** @brief target_twist_ filtered as the pose target is: the derivative of the desired pose */
   task_frame::Vector6d desired_twist_ = task_frame::Vector6d::Zero();
+  realtime_tools::RealtimeBuffer<std::shared_ptr<geometry_msgs::msg::AccelStamped>> target_acceleration_buffer_;
+  std::atomic<bool> new_target_acceleration_{false};
+  /** @brief The last target acceleration, base frame, zero when stale (acceleration_feedforward) */
+  task_frame::Vector6d target_acceleration_ = task_frame::Vector6d::Zero();
+  /** @brief The cycle target_acceleration_ was read on; empty when there is none or it went stale */
+  std::optional<rclcpp::Time> target_acceleration_time_;
+  /** @brief target_acceleration_ through the pose target's filter */
+  task_frame::Vector6d desired_acceleration_ = task_frame::Vector6d::Zero();
   /** @brief The impedance wrench in the law's frame (task-frame law or target twist) */
   task_frame::Vector6d task_wrench_ = task_frame::Vector6d::Zero();
 
@@ -273,18 +292,20 @@ private:
   Eigen::Matrix<double, 6, 1> topic_damping_ratio_ = Eigen::Matrix<double, 6, 1>::Ones();
   /** @brief Topic-provided error clip [x, y, z, rx, ry, rz] (m, rad) */
   Eigen::Matrix<double, 6, 1> topic_error_clip_ = Eigen::Matrix<double, 6, 1>::Zero();
-  /** @brief Clamped diagonal of the operational-space inertia used by the damping-ratio rule */
+  /** @brief Clamped diagonal of the operational-space inertia (damping-ratio rule, inertia term) */
   Eigen::Matrix<double, 6, 1> effective_mass_ = Eigen::Matrix<double, 6, 1>::Ones();
   /** @brief Scale the sampled-damping guard applied last cycle (1 = not active) */
   double damping_guard_scale_ = 1.0;
-  /** @brief Joint armature added to the URDF mass matrix for the damping-ratio rule */
+  /** @brief Joint armature added to the URDF mass matrix for the effective mass */
   Eigen::VectorXd joint_armature_;
-  /** @brief Mass matrix with armature (damping-ratio rule) */
+  /** @brief Mass matrix with armature (effective mass) */
   Eigen::MatrixXd M_arm_;
   /** @brief Cholesky factor of M_arm_ */
   Eigen::LLT<Eigen::MatrixXd> M_arm_llt_;
   /** @brief M_arm^-1 J^T (nv x 6) */
   Eigen::MatrixXd Minv_Jt_;
+  /** @brief The inverse of the operational-space inertia along the axes the damping is read in (update_effective_mass_) */
+  Eigen::Matrix<double, 6, 6> Lambda_inv_ = Eigen::Matrix<double, 6, 6>::Identity();
 
   /** @brief Nullspace stiffness matrix for posture control */
   Eigen::MatrixXd nullspace_stiffness;

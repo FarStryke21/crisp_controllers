@@ -211,6 +211,10 @@ cartesian_controller:
       type: string
       default_value: "target_twist"
       description: "Topic name for the target twist (use_target_twist)."
+    target_acceleration:
+      type: string
+      default_value: "target_acceleration"
+      description: "Topic name for the target acceleration (acceleration_feedforward)."
 
   log:
     enabled:
@@ -401,7 +405,7 @@ cartesian_controller:
         value:
           type: double
           default_value: 0.0
-          description: "Reflected rotor inertia [kg m^2] added to the joint's diagonal entry of the URDF mass matrix before the operational-space inertia is computed (the URDF carries none; the simulated FR3 has 0.1 per joint in the teleoperation cells). Used only for the damping-ratio rule."
+          description: "Reflected rotor inertia [kg m^2] added to the joint's diagonal entry of the URDF mass matrix before the operational-space inertia is computed (the URDF carries none; the simulated FR3 has 0.1 per joint in the teleoperation cells). Used only for the effective mass (damping-ratio rule, acceleration_feedforward)."
           validation:
             bounds<>: [0.0, 10.0]
     max_damping_step:
@@ -445,9 +449,17 @@ cartesian_controller:
   target_twist_timeout:
     type: double
     default_value: 0.1
-    description: "A target twist older than this [s] counts as zero (use_target_twist)."
+    description: "A target twist, or target acceleration, older than this [s] counts as zero (use_target_twist, acceleration_feedforward)."
     validation:
       gt<>: [0.0]
+
+  acceleration_feedforward:
+    type: double
+    default_value: 0.0
+    read_only: true
+    description: "Inertia term (default 0: no subscription, the law of use_target_twist, unchanged). Above 0, F = K clip(e) + D (twist_feedforward v_d - v) + acceleration_feedforward M a_d: a_d the acceleration of the pose target on topics.target_acceleration (geometry_msgs/AccelStamped in the base frame, the derivative of the target twist), passed through filter.target_pose as the pose and twist are; M the effective mass per axis, the one the damping ratio is taken on (variable_damping_ratio: its floors, ceilings and joint_armature; computed also without a damping ratio topic). With twist_feedforward 1 and 1 here an arm whose mass is M follows the target without lag and stops without overrunning. The term is inside the force bound of use_target_twist, spring, velocity and inertia terms together, and a lowered clip lowers it as it lowers v_d. Where a contact stops the arm the term is a force on the contact, up to that bound; the publisher of a_d lowers it there if that is not wanted. Needs use_target_twist. Read only: set at configure."
+    validation:
+      bounds<>: [0.0, 1.0]
 
   use_task_frame:
     type: bool

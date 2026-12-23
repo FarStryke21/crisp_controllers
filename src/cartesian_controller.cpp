@@ -98,6 +98,9 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
   }
   if (params_.use_target_twist) {
     update_desired_twist_(time);
+    if (params_.acceleration_feedforward > 0.0) {
+      update_desired_acceleration_(time);
+    }
   }
 
   pinocchio::forwardKinematics(model_, data_, q_pin, dq);
@@ -192,6 +195,11 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     Mx = pseudo_inverse(Mx_inv, params_.operational_space_regularization);
   }
 
+  const bool velocity_error = params_.use_target_twist && params_.limit_error;
+  const bool inertia_term = velocity_error && params_.acceleration_feedforward > 0.0;
+  if (use_topic_damping_ratio_ || inertia_term) {
+    update_effective_mass_();
+  }
   if (use_topic_damping_ratio_) {
     // Damping from per-axis ratios on the current stiffness and effective mass (J is in the controller's frame).
     update_damping_from_ratio_();
@@ -211,7 +219,6 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     return controller_interface::return_type::ERROR;
   }
 
-  const bool velocity_error = params_.use_target_twist && params_.limit_error;
   if (task_frame_rotated_ || velocity_error) {
     // The six stiffness, damping and clip values along and about the task axes (the law's own while the task frame is
     // off or the identity); the wrench back in the law's frame.
@@ -222,8 +229,18 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
       const auto & clip = params_.task.error_clip;
       task_frame::Vector6d configured_clip;
       configured_clip << clip.x, clip.y, clip.z, clip.rx, clip.ry, clip.rz;
-      task_wrench_ = target_twist::impedance_wrench(
-        task_frame_R_, error, max_delta_, configured_clip, stiffness.diagonal(), damping.diagonal(), twist, feedforward, &task_error_);
+      if (inertia_term) {
+        const task_frame::Vector6d acceleration = params_.acceleration_feedforward *
+          target_twist::in_law_frame(
+            desired_acceleration_, params_.use_local_jacobian, end_effector_pose.rotation());
+        task_wrench_ = target_twist::impedance_wrench(
+          task_frame_R_, error, max_delta_, configured_clip, stiffness.diagonal(), damping.diagonal(),
+          effective_mass_, twist, feedforward, acceleration, &task_error_);
+      } else {
+        task_wrench_ = target_twist::impedance_wrench(
+          task_frame_R_, error, max_delta_, configured_clip, stiffness.diagonal(), damping.diagonal(), twist,
+          feedforward, &task_error_);
+      }
     } else {
       task_wrench_ = task_frame::impedance_wrench(
         task_frame_R_, error, params_.limit_error, max_delta_, stiffness.diagonal(), damping.diagonal(), twist,
@@ -419,7 +436,7 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
   nullspace_stiffness = Eigen::MatrixXd::Zero(model_.nv, model_.nv);
   nullspace_damping = Eigen::MatrixXd::Zero(model_.nv, model_.nv);
 
-  // Damping-ratio rule: joint armature (reflected rotor inertia) that the URDF does not carry.
+  // Effective mass (damping-ratio rule, inertia term): joint armature (reflected rotor inertia) that the URDF does not carry.
   joint_armature_ = Eigen::VectorXd::Zero(model_.nv);
   for (size_t i = 0; i < params_.joints.size(); ++i) {
     const auto & joint = params_.joints.at(i);
@@ -430,6 +447,7 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
   M_arm_ = Eigen::MatrixXd::Zero(model_.nv, model_.nv);
   M_arm_llt_ = Eigen::LLT<Eigen::MatrixXd>(model_.nv);
   Minv_Jt_ = Eigen::MatrixXd::Zero(model_.nv, 6);
+  Lambda_inv_.setIdentity();
   effective_mass_.setOnes();
   topic_damping_ratio_.setOnes();
   topic_error_clip_.setZero();
@@ -643,6 +661,41 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
     RCLCPP_INFO(get_node()->get_logger(), "Target twist OFF (use_target_twist false): the damping acts on the arm's velocity");
   }
 
+  new_target_acceleration_ = false;
+  target_acceleration_.setZero();
+  target_acceleration_time_.reset();
+  desired_acceleration_.setZero();
+  if (params_.acceleration_feedforward > 0.0) {
+    if (!params_.use_target_twist) {
+      RCLCPP_ERROR(get_node()->get_logger(),
+        "acceleration_feedforward needs use_target_twist: the inertia term completes the velocity error and shares its bound.");
+      return CallbackReturn::ERROR;
+    }
+    const auto target_acceleration_topic = params_.topics.target_acceleration.empty()
+      ? std::string("target_acceleration") : params_.topics.target_acceleration;
+    auto target_acceleration_callback =
+      [this, target_acceleration_topic](const std::shared_ptr<geometry_msgs::msg::AccelStamped> msg) -> void {
+      if (!check_topic_publisher_count(target_acceleration_topic)) {
+        RCLCPP_WARN_THROTTLE(
+          get_node()->get_logger(),
+          *get_node()->get_clock(),
+          1000,
+          "Ignoring message on '%s' due to multiple publishers detected!",
+          target_acceleration_topic.c_str());
+        return;
+      }
+      target_acceleration_buffer_.writeFromNonRT(msg);
+      new_target_acceleration_ = true;
+    };
+    acceleration_sub_ = get_node()->create_subscription<geometry_msgs::msg::AccelStamped>(
+      target_acceleration_topic, rclcpp::QoS(1), target_acceleration_callback);
+    RCLCPP_INFO(get_node()->get_logger(),
+      "Inertia term ON: topic %s (base frame), feed-forward %.2f, zero after %.3f s without a message",
+      target_acceleration_topic.c_str(), params_.acceleration_feedforward, params_.target_twist_timeout);
+  } else {
+    acceleration_sub_.reset();
+  }
+
   // Initialize all control vectors with appropriate dimensions
   tau_task = Eigen::VectorXd::Zero(model_.nv);
   tau_joint_limits = Eigen::VectorXd::Zero(model_.nv);
@@ -813,6 +866,10 @@ CartesianController::on_activate(const rclcpp_lifecycle::State & /*previous_stat
   target_twist_.setZero();
   target_twist_time_.reset();
   desired_twist_.setZero();
+  new_target_acceleration_ = false;
+  target_acceleration_.setZero();
+  target_acceleration_time_.reset();
+  desired_acceleration_.setZero();
 
   RCLCPP_INFO(get_node()->get_logger(), "Controller activated.");
   return CallbackReturn::SUCCESS;
@@ -1016,9 +1073,32 @@ void CartesianController::update_desired_twist_(const rclcpp::Time & time) {
   desired_twist_ = exponential_moving_average(desired_twist_, target_twist_, params_.filter.target_pose);
 }
 
-void CartesianController::update_damping_from_ratio_() {
+void CartesianController::update_desired_acceleration_(const rclcpp::Time & time) {
+  if (new_target_acceleration_.exchange(false)) {
+    const auto msg = *target_acceleration_buffer_.readFromRT();
+    const auto & a = msg->accel;
+    task_frame::Vector6d acceleration;
+    acceleration << a.linear.x, a.linear.y, a.linear.z, a.angular.x, a.angular.y, a.angular.z;
+    if (acceleration.allFinite()) {
+      target_acceleration_ = acceleration;
+      target_acceleration_time_ = time;
+    } else {
+      RCLCPP_WARN_THROTTLE(
+        get_node()->get_logger(), *get_node()->get_clock(), 1000,
+        "Target acceleration contains NaN/Inf. Ignoring.");
+    }
+  }
+  if (target_acceleration_time_ && (time - *target_acceleration_time_).seconds() > params_.target_twist_timeout) {
+    target_acceleration_.setZero();
+    target_acceleration_time_.reset();
+  }
+  desired_acceleration_ =
+    exponential_moving_average(desired_acceleration_, target_acceleration_, params_.filter.target_pose);
+}
+
+void CartesianController::update_effective_mass_() {
   const auto & p = params_.variable_damping_ratio;
-  Eigen::Matrix<double, 6, 6> Lambda_inv = Eigen::Matrix<double, 6, 6>::Identity();
+  Lambda_inv_.setIdentity();
 
   if (params_.use_operational_space) {
     // tau = J^T Mx (K e - D v): the closed loop already has unit mass on every axis.
@@ -1033,15 +1113,15 @@ void CartesianController::update_damping_from_ratio_() {
     M_arm_llt_.compute(M_arm_);
     if (M_arm_llt_.info() == Eigen::Success && J.allFinite()) {
       Minv_Jt_ = M_arm_llt_.solve(J.transpose());
-      Lambda_inv = J * Minv_Jt_;
+      Lambda_inv_ = J * Minv_Jt_;
       // Damped inverse: bounded near singular configurations; the floor and ceiling below bound it again.
-      const Eigen::MatrixXd Lambda = pseudo_inverse(Lambda_inv, params_.operational_space_regularization);
+      const Eigen::MatrixXd Lambda = pseudo_inverse(Lambda_inv_, params_.operational_space_regularization);
       task_frame::Matrix6d Lambda_task;
       if (task_frame_rotated_) {
         // Task-frame law: the effective mass along the task axes, diag(Rbar^T Lambda Rbar), and the guard's
         // Lambda^-1 in the same axes (the damping matrix is diagonal there).
         Lambda_task = task_frame::matrix_to_task(task_frame_R_, task_frame::Matrix6d(Lambda));
-        Lambda_inv = task_frame::matrix_to_task(task_frame_R_, Lambda_inv);
+        Lambda_inv_ = task_frame::matrix_to_task(task_frame_R_, Lambda_inv_);
       }
       for (int i = 0; i < 6; ++i) {
         const double lo = i < 3 ? p.min_mass : p.min_inertia;
@@ -1054,9 +1134,13 @@ void CartesianController::update_damping_from_ratio_() {
       }
     } else {
       RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
-        "Mass matrix factorisation failed; keeping the previous effective masses for the damping.");
+        "Mass matrix factorisation failed; keeping the previous effective masses.");
     }
   }
+}
+
+void CartesianController::update_damping_from_ratio_() {
+  const auto & p = params_.variable_damping_ratio;
 
   Eigen::Matrix<double, 6, 1> d;
   for (int i = 0; i < 6; ++i) {
@@ -1071,7 +1155,7 @@ void CartesianController::update_damping_from_ratio_() {
   if (p.max_damping_step > 0.0 && rate > 0 && !params_.use_operational_space) {
     const double dt = 1.0 / static_cast<double>(rate);
     const Eigen::Matrix<double, 6, 1> s = d.cwiseSqrt();
-    const Eigen::Matrix<double, 6, 6> A = s.asDiagonal() * Lambda_inv * s.asDiagonal();
+    const Eigen::Matrix<double, 6, 6> A = s.asDiagonal() * Lambda_inv_ * s.asDiagonal();
     Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 6, 6>> es(A, Eigen::EigenvaluesOnly);
     const double step = dt * es.eigenvalues().maxCoeff();
     if (std::isfinite(step) && step > p.max_damping_step) {

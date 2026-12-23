@@ -1,4 +1,4 @@
-// Tests of include/crisp_controllers/utils/target_twist.hpp: the velocity-error term of the impedance law.
+// Tests of include/crisp_controllers/utils/target_twist.hpp: the velocity-error and inertia terms of the impedance law.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -56,6 +56,46 @@ struct Axis {
 Axis axis(double ratio, double gain) {
   const double m = 14.1, k = 600.0;  // 600 N/m at ratio 1: 184 N s/m, the driven run's
   return Axis{m, k, 2.0 * ratio * std::sqrt(k * m), 0.03, gain};
+}
+
+// The law before the inertia term, written out: what it must be with the term off.
+Vector6d without_inertia_term(const Draw & s) {
+  const Vector6d e = tf::clip(tf::to_task(s.R, s.e), s.clip);
+  const Vector6d v = tf::to_task(s.R, s.v), box = s.k.cwiseProduct(s.clip);
+  const Vector6d upper = box + s.d.cwiseProduct(v.cwiseMax(0.0));
+  const Vector6d lower = -box + s.d.cwiseProduct(v.cwiseMin(0.0));
+  const Vector6d vd = tt::clip_share(s.clip, s.clip0).cwiseProduct(tf::to_task(s.R, s.vd));
+  const Vector6d drive = s.k.cwiseProduct(e) + s.d.cwiseProduct(vd);
+  return tf::from_task(s.R, drive.cwiseMax(lower).cwiseMin(upper) - s.d.cwiseProduct(v));
+}
+
+Vector6d with_inertia_term(const Draw & s, const Vector6d & m, const Vector6d & ad) {
+  return tt::impedance_wrench(s.R, s.e, s.clip, s.clip0, s.k, s.d, m, s.v, s.vd, ad);
+}
+
+struct Following {
+  double lag = 0.0, overrun = 0.0;  // largest distance behind the target while it moves, and past its stop
+};
+
+// A mass `true_mass` under the law with the axis's own mass, a target that moves `length` in `time` (minimum jerk) and stops.
+Following follow(Axis a, double true_mass, double gain_a, double length, double time) {
+  Following out;
+  const double dt = 1.0 / 400.0;
+  for (int n = 0; n < 400 * 4; ++n) {
+    const double u = std::min(n * dt / time, 1.0);
+    const double xd = length * u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+    const double vd = length / time * 30.0 * u * u * (1.0 - u) * (1.0 - u);
+    const double ad = length / (time * time) * 60.0 * u * (1.0 - u) * (1.0 - 2.0 * u);
+    const Vector6d w = tt::impedance_wrench(
+      Eigen::Matrix3d::Identity(), Vector6d::Constant(xd - a.x), Vector6d::Constant(a.clip), Vector6d::Constant(0.03),
+      Vector6d::Constant(a.k), Vector6d::Constant(a.d), Vector6d::Constant(a.m), Vector6d::Constant(a.v),
+      Vector6d::Constant(a.gain * vd), Vector6d::Constant(gain_a * ad));
+    out.lag = std::max(out.lag, xd - a.x);
+    out.overrun = std::max(out.overrun, a.x - length);
+    a.v += dt * w[0] / true_mass;
+    a.x += dt * a.v;
+  }
+  return out;
 }
 
 double steady_error(double ratio, double gain, double speed) {
@@ -166,4 +206,82 @@ TEST(TargetTwist, BaseTwistInTheLawsFrame) {
   tool << 0.1, 0.0, 0.0, 0.0, -0.2, 0.3;
   EXPECT_LT((tt::in_law_frame(base, true, R) - tool).norm(), 1e-15);
   EXPECT_EQ(tt::in_law_frame(base, false, R), base);
+}
+
+TEST(InertiaTerm, OffIsTheLawWithoutItBitForBit) {
+  std::mt19937 gen(13);
+  for (int n = 0; n < 2000; ++n) {
+    const Draw s = draw(gen);
+    const Vector6d want = without_inertia_term(s);
+    const Vector6d no_term = tt::impedance_wrench(s.R, s.e, s.clip, s.clip0, s.k, s.d, s.v, s.vd);
+    const Vector6d no_acceleration = with_inertia_term(s, Vector6d::Constant(10.0), Vector6d::Zero());
+    for (int i = 0; i < 6; ++i) {
+      EXPECT_EQ(no_term[i], want[i]) << "draw " << n << " axis " << i;
+      EXPECT_EQ(no_acceleration[i], want[i]) << "draw " << n << " axis " << i;
+    }
+  }
+}
+
+TEST(InertiaTerm, SmoothTargetFollowedWithoutLagAndWithoutOverrun) {
+  // 60 mm in 0.6 s, at two stiffnesses. The largest acceleration, 0.96 m/s^2, needs 13.6 N of the bound's 18 N
+  // at 600 N/m.
+  for (const double k : {600.0, 900.0}) {
+    Axis a = axis(1.0, 1.0);
+    a.k = k;
+    a.d = 2.0 * std::sqrt(k * a.m);
+    const Following velocity_only = follow(a, a.m, 0.0, 0.06, 0.6), full = follow(a, a.m, 1.0, 0.06, 0.6);
+    EXPECT_GT(velocity_only.overrun, 0.002);
+    EXPECT_LT(full.overrun, 0.0002);
+    EXPECT_LT(full.lag, 0.0002);
+  }
+}
+
+TEST(InertiaTerm, BetterThanNoneWithTheMassWrongBy40Percent) {
+  const Axis a = axis(1.0, 1.0);
+  for (const double ratio : {0.6, 1.4}) {
+    const Following none = follow(a, ratio * a.m, 0.0, 0.06, 0.6), full = follow(a, ratio * a.m, 1.0, 0.06, 0.6);
+    EXPECT_LT(full.overrun, 0.6 * none.overrun) << ratio;
+    EXPECT_LT(full.lag, 0.8 * none.lag) << ratio;
+  }
+}
+
+TEST(InertiaTerm, ForceBoundHoldsWithIt) {
+  std::mt19937 gen(17);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  int reached = 0;
+  for (int n = 0; n < 20000; ++n) {
+    Draw s = draw(gen);
+    if (n % 2) {
+      s.v.setZero();  // blocked
+    }
+    Vector6d m, ad;
+    for (int i = 0; i < 6; ++i) {
+      m[i] = 10.0 + 9.0 * u(gen);
+      ad[i] = 5.0 * u(gen);
+    }
+    const Vector6d w = tf::to_task(s.R, with_inertia_term(s, m, ad)), v = tf::to_task(s.R, s.v);
+    for (int i = 0; i < 6; ++i) {
+      const double box = s.k[i] * s.clip[i];
+      EXPECT_LE(w[i], box + s.d[i] * std::max(-v[i], 0.0) + 1e-9);
+      EXPECT_GE(w[i], -box - s.d[i] * std::max(v[i], 0.0) - 1e-9);
+      reached += std::abs(std::abs(w[i]) - box) < 1e-9;
+    }
+  }
+  EXPECT_GT(reached, 1000);
+}
+
+TEST(InertiaTerm, ScaledByMassAndClipShareAlongTheTaskAxes) {
+  std::mt19937 gen(19);
+  for (int n = 0; n < 200; ++n) {
+    Draw s = draw(gen);
+    s.e.setZero();
+    s.v.setZero();
+    s.vd.setZero();
+    Vector6d m, ad_task;
+    m << 12.0, 5.0, 7.0, 0.4, 0.6, 0.1;
+    ad_task << 0.05, -0.05, 0.04, 0.5, -0.5, 0.5;
+    const Vector6d w = tf::to_task(s.R, with_inertia_term(s, m, tf::from_task(s.R, ad_task)));
+    const Vector6d want = tt::clip_share(s.clip, s.clip0).cwiseProduct(m.cwiseProduct(ad_task));
+    EXPECT_LT((w - want).norm(), 1e-12);  // and none across the axis of motion
+  }
 }
