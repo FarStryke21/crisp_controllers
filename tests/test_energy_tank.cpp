@@ -1,0 +1,444 @@
+// Tests of include/crisp_controllers/utils/energy_tank.hpp: the energy tank that pays for changes of the gains.
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <random>
+#include <vector>
+
+#include <Eigen/Eigenvalues>
+
+#include "crisp_controllers/utils/energy_tank.hpp"
+#include "crisp_controllers/utils/target_twist.hpp"
+
+namespace et = crisp_controllers::energy_tank;
+namespace tf = crisp_controllers::task_frame;
+namespace tt = crisp_controllers::target_twist;
+using et::Vector6d;
+
+namespace {
+
+constexpr double kDt = 1.0 / 400.0;
+
+Eigen::Quaterniond any_rotation(std::mt19937 & gen) {
+  std::normal_distribution<double> n(0.0, 1.0);
+  return Eigen::Quaterniond(n(gen), n(gen), n(gen), n(gen)).normalized();
+}
+
+et::Gains gains(double k_trans, double clip_trans, double k_rot = 30.0, double clip_rot = 0.1) {
+  et::Gains g;
+  g.k << Eigen::Vector3d::Constant(k_trans), Eigen::Vector3d::Constant(k_rot);
+  g.clip << Eigen::Vector3d::Constant(clip_trans), Eigen::Vector3d::Constant(clip_rot);
+  return g;
+}
+
+et::Gains any_gains(std::mt19937 & gen) {
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  et::Gains g;
+  g.q = any_rotation(gen);
+  for (int i = 0; i < 6; ++i) {
+    g.k[i] = i < 3 ? 50.0 + 850.0 * u(gen) : 1.0 + 59.0 * u(gen);
+    g.clip[i] = i < 3 ? 0.005 + 0.095 * u(gen) : 0.02 + 0.4 * u(gen);
+  }
+  return g;
+}
+
+Vector6d any_error(std::mt19937 & gen, double trans = 0.1, double rot = 0.3) {
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  Vector6d e;
+  for (int i = 0; i < 6; ++i) {
+    e[i] = (i < 3 ? trans : rot) * u(gen);
+  }
+  return e;
+}
+
+Vector6d x_error(double metres) {
+  Vector6d e = Vector6d::Zero();
+  e[0] = metres;
+  return e;
+}
+
+tf::Matrix6d matrix(const et::Gains & g) {
+  return tf::matrix_from_task_diagonal(g.q.toRotationMatrix(), g.k);
+}
+
+et::EnergyTank tank_at(double level, double ceiling = 0.2, double floor = 0.02) {
+  et::EnergyTank t;
+  t.reset(level, ceiling, floor);
+  return t;
+}
+
+void expect_same(const et::Gains & a, const et::Gains & b) {
+  EXPECT_TRUE(a.q.coeffs() == b.q.coeffs());
+  EXPECT_TRUE(a.k == b.k);
+  EXPECT_TRUE(a.clip == b.clip);
+}
+
+}  // namespace
+
+// The energy is the work of the clipped spring's force, and e^T K e / 2 on the base-frame matrix within the clip.
+TEST(EnergyTank, SpringEnergyIsTheWorkOfTheForceApplied) {
+  std::mt19937 gen(1);
+  for (int n = 0; n < 200; ++n) {
+    et::Gains g = any_gains(gen);
+    const Vector6d e = any_error(gen);
+    const Eigen::Matrix3d R = g.q.toRotationMatrix();
+    double work = 0.0;
+    const int steps = 2000;
+    for (int i = 0; i < steps; ++i) {
+      const Vector6d at = (i + 0.5) / steps * e;
+      const Vector6d force = tf::impedance_wrench(R, at, true, g.clip, g.k, Vector6d::Zero(), Vector6d::Zero());
+      work += force.dot(e) / steps;
+    }
+    EXPECT_NEAR(et::spring_energy(g, e), work, 1e-5 * (1.0 + work));
+    g.clip.setConstant(10.0);
+    EXPECT_NEAR(et::spring_energy(g, e), 0.5 * e.dot(matrix(g) * e), 1e-12);
+  }
+}
+
+TEST(EnergyTank, FirstRequestSetsTheGainsWithoutPayment) {
+  et::EnergyTank t = tank_at(0.1);
+  const et::Gains g = gains(600.0, 0.03);
+  const et::Admission a = t.request(g, x_error(0.069));
+  expect_same(a.gains, g);
+  EXPECT_EQ(t.level(), 0.1);
+  EXPECT_FALSE(a.held());
+}
+
+TEST(EnergyTank, StiffeningAtZeroErrorPassesAtOnceWithAnEmptyTank) {
+  et::EnergyTank t = tank_at(0.0);
+  t.request(gains(100.0, 0.01, 2.0, 0.02), Vector6d::Zero());
+  const et::Gains stiff = gains(900.0, 0.1, 60.0, 0.5);
+  const et::Admission a = t.request(stiff, Vector6d::Zero());
+  expect_same(a.gains, stiff);
+  EXPECT_EQ(a.paid, 0.0);
+  EXPECT_FALSE(a.held());
+}
+
+// At a large error with nothing in store the stiffness stays; as heat comes in it rises with it, and it arrives exactly.
+TEST(EnergyTank, StiffeningAtALargeErrorHoldsAndCompletesAsTheTankFills) {
+  et::EnergyTank t = tank_at(0.0);
+  const Vector6d e = x_error(0.03);
+  const et::Gains soft = gains(150.0, 0.03), stiff = gains(600.0, 0.03);
+  t.request(soft, e);
+  et::Admission a = t.request(stiff, e);
+  EXPECT_TRUE(a.held());
+  EXPECT_NEAR(a.gains.k[0], 150.0, 1e-6);
+  EXPECT_EQ(a.paid, 0.0);
+
+  const double needed = et::spring_energy(stiff, e) - et::spring_energy(soft, e);  // 0.2025 J
+  double heat = 0.0, last = a.gains.k[0];
+  int cycles = 0;
+  while (a.held() && cycles < 1000) {
+    t.fill(0.001);
+    heat += 0.001;
+    a = t.request(stiff, e);
+    EXPECT_GE(a.gains.k[0], last - 1e-9);
+    last = a.gains.k[0];
+    EXPECT_NEAR(t.added(), std::clamp(heat - 0.02, 0.0, needed), 1e-9);  // the floor stays in the tank
+    ++cycles;
+  }
+  expect_same(a.gains, stiff);
+  EXPECT_NEAR(heat, needed + 0.02, 0.0011);
+  EXPECT_NEAR(t.added(), needed, 1e-9);
+}
+
+TEST(EnergyTank, SofteningAlwaysPassesAndGivesNothingBack) {
+  std::mt19937 gen(2);
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  for (int n = 0; n < 2000; ++n) {
+    et::EnergyTank t = tank_at(0.0);
+    const et::Gains old = any_gains(gen);
+    et::Gains soft = old;
+    for (int i = 0; i < 6; ++i) {
+      soft.k[i] *= u(gen);
+      soft.clip[i] *= u(gen);
+    }
+    const Vector6d e = any_error(gen);
+    t.request(old, e);
+    const et::Admission a = t.request(soft, e);
+    expect_same(a.gains, soft);
+    EXPECT_EQ(t.level(), 0.0);
+  }
+}
+
+// An axis that softens is not kept stiff by another that has to wait.
+TEST(EnergyTank, AnAxisSoftensWhileAnotherIsHeld) {
+  et::EnergyTank t = tank_at(0.0);
+  Vector6d e = x_error(0.05);
+  e[1] = 0.001;
+  t.request(gains(300.0, 0.03), e);
+  et::Gains asked = gains(300.0, 0.03);
+  asked.k[0] = 900.0;
+  asked.k[1] = 60.0;
+  const et::Admission a = t.request(asked, e);
+  EXPECT_TRUE(a.held());
+  EXPECT_NEAR(a.gains.k[1], 60.0, 1e-9);
+  EXPECT_LT(a.gains.k[0], 301.0);
+}
+
+// A turn of 90 degrees at constant eigenvalues: the 600 N/m axis comes onto the error.
+TEST(EnergyTank, AFrameTurnAtConstantEigenvaluesIsCharged) {
+  const Vector6d e = x_error(0.02);
+  et::Gains across = gains(0.0, 0.03);
+  across.k.head<3>() << 100.0, 600.0, 100.0;
+  et::Gains along = across;
+  along.q = Eigen::Quaterniond(Eigen::AngleAxisd(M_PI / 2, Eigen::Vector3d::UnitZ()));
+
+  et::EnergyTank rich = tank_at(0.2);
+  rich.request(across, e);
+  const et::Admission paid = rich.request(along, e);
+  EXPECT_NEAR(paid.paid, 0.5 * 500.0 * 0.02 * 0.02, 1e-12);  // 0.1 J
+  EXPECT_NEAR(rich.level(), 0.1, 1e-12);
+  // Back again: energy leaves the spring, the tank gets none of it.
+  EXPECT_FALSE(rich.request(across, e).held());
+  EXPECT_NEAR(rich.level(), 0.1, 1e-12);
+
+  et::EnergyTank poor = tank_at(0.05);  // 0.03 J to spend: sin^2(angle) = 0.3
+  poor.request(across, e);
+  const et::Admission part = poor.request(along, e);
+  EXPECT_TRUE(part.held());
+  EXPECT_NEAR(part.paid, 0.03, 1e-9);
+  EXPECT_NEAR(part.gains.q.angularDistance(across.q), std::asin(std::sqrt(0.3)), 1e-6);
+  EXPECT_NEAR(poor.level(), 0.02, 1e-9);
+}
+
+// The arbiter's return to nominal at the worst moment recorded: 600 N/m and 30 mm asked for at 69 mm of error.
+TEST(EnergyTank, AReturnToNominalAtALargeErrorIsHeldToTheBudget) {
+  const Vector6d e = x_error(0.069);
+  const et::Gains contact = gains(150.0, 0.01), nominal = gains(600.0, 0.03);
+  const double asked = et::spring_energy(nominal, e) - et::spring_energy(contact, e);
+  EXPECT_NEAR(asked, 0.876, 0.001);
+
+  et::EnergyTank t = tank_at(0.2);
+  t.request(contact, e);
+  double added = 0.0;
+  for (int n = 0; n < 400; ++n) {  // one second, nothing dissipated
+    const et::Admission a = t.request(nominal, e);
+    EXPECT_TRUE(a.held());
+    added += a.paid;
+  }
+  EXPECT_NEAR(added, 0.18, 1e-9);
+  EXPECT_NEAR(t.level(), 0.02, 1e-9);
+}
+
+// Whatever passes lies between the gains in force and those asked for, and is affordable; the matrix stays positive definite.
+TEST(EnergyTank, WhatPassesLiesBetweenOldAndNew) {
+  std::mt19937 gen(3);
+  std::uniform_real_distribution<double> u(0.0, 0.05);
+  int held = 0;
+  for (int n = 0; n < 20000; ++n) {
+    const et::Gains old = any_gains(gen), asked = any_gains(gen);
+    const Vector6d e = any_error(gen);
+    const double budget = n % 3 == 0 ? 0.0 : u(gen);
+    const et::Admission a = et::admit(old, asked, e, budget);
+    const double dv = et::spring_energy(a.gains, e) - et::spring_energy(old, e);
+    ASSERT_LE(dv, budget + 1e-12);
+    ASSERT_NEAR(a.paid, std::max(dv, 0.0), 1e-12);
+    for (int i = 0; i < 6; ++i) {
+      const double f = a.gains.k[i] * a.gains.clip[i], f0 = old.k[i] * old.clip[i], f1 = asked.k[i] * asked.clip[i];
+      ASSERT_GE(a.gains.k[i], std::min(old.k[i], asked.k[i]) - 1e-9);
+      ASSERT_LE(a.gains.k[i], std::max(old.k[i], asked.k[i]) + 1e-9);
+      ASSERT_GE(a.gains.clip[i], std::min(old.clip[i], asked.clip[i]) - 1e-12);
+      ASSERT_LE(a.gains.clip[i], std::max(old.clip[i], asked.clip[i]) + 1e-12);
+      ASSERT_GE(f, std::min(f0, f1) - 1e-9);
+      ASSERT_LE(f, std::max(f0, f1) + 1e-9);
+    }
+    // The axes lie on the shortest arc between the two frames.
+    ASSERT_NEAR(
+      a.gains.q.angularDistance(old.q) + a.gains.q.angularDistance(asked.q), old.q.angularDistance(asked.q), 1e-6);
+    const tf::Matrix6d K = matrix(a.gains);
+    ASSERT_LT((K - K.transpose()).cwiseAbs().maxCoeff(), 1e-9);
+    const double smallest = Eigen::SelfAdjointEigenSolver<tf::Matrix6d>(K).eigenvalues().minCoeff();
+    ASSERT_GE(smallest, std::min(old.k.minCoeff(), asked.k.minCoeff()) - 1e-9);
+    held += a.held();
+  }
+  EXPECT_GT(held, 5000);
+}
+
+// Of what remains, the largest part passes: a little more of it would cost more than the budget.
+TEST(EnergyTank, TheLargestAffordableRisePasses) {
+  std::mt19937 gen(4);
+  std::uniform_real_distribution<double> u(1.1, 3.0);
+  for (int n = 0; n < 2000; ++n) {
+    const et::Gains old = any_gains(gen);
+    et::Gains asked = old;
+    for (int i = 0; i < 6; ++i) {
+      asked.k[i] *= u(gen);
+    }
+    const Vector6d e = any_error(gen);
+    const double whole = et::spring_energy(asked, e) - et::spring_energy(old, e);
+    const et::Admission a = et::admit(old, asked, e, 0.3 * whole);
+    ASSERT_TRUE(a.held());
+    ASSERT_NEAR(a.paid, 0.3 * whole, 1e-6 * whole);
+  }
+}
+
+TEST(EnergyTank, NothingPassesOnAValueThatIsNotFinite) {
+  et::EnergyTank t = tank_at(0.2);
+  const et::Gains g = gains(300.0, 0.03);
+  t.request(g, Vector6d::Zero());
+  et::Gains bad = g;
+  bad.k[2] = std::numeric_limits<double>::quiet_NaN();
+  const et::Admission a = t.request(bad, x_error(0.01));
+  expect_same(a.gains, g);
+  EXPECT_TRUE(a.held());
+  expect_same(t.request(gains(600.0, 0.03), x_error(std::numeric_limits<double>::infinity())).gains, g);
+  EXPECT_EQ(t.level(), 0.2);
+  t.fill(std::numeric_limits<double>::quiet_NaN());
+  EXPECT_EQ(t.level(), 0.2);
+}
+
+namespace {
+
+// A 6-axis mass (diagonal in the base) under the law with its target twist and inertia term, wrench held over each cycle.
+// It keeps its own account of the damping element's heat: the work of the held force between the moving far end and the arm.
+struct Arm {
+  Vector6d mass, x = Vector6d::Zero(), v = Vector6d::Zero();
+  double heat = 0.0;
+
+  et::Damper cycle(const et::Gains & g, const Vector6d & clip0, const Vector6d & target, const Vector6d & target_twist,
+                   const Vector6d & target_acceleration, const Vector6d & outside, double ratio) {
+    const Eigen::Matrix3d R = g.q.toRotationMatrix();
+    const Eigen::Matrix3d I = Eigen::Matrix3d::Identity();
+    const Vector6d m = tf::matrix_to_task(R, tf::Matrix6d(mass.asDiagonal())).diagonal();
+    const Vector6d d = 2.0 * ratio * g.k.cwiseProduct(m).cwiseSqrt();
+    Vector6d e_task;
+    const Vector6d w = tt::impedance_wrench(
+      R, target - x, g.clip, clip0, g.k, d, m, v, target_twist, target_acceleration, &e_task);
+    const Vector6d share = tt::clip_share(g.clip, clip0);
+    const et::Damper damper = et::damper(
+      R, I, w, e_task, g.k, d, v, share.cwiseProduct(tf::to_task(R, target_twist)),
+      m.cwiseProduct(share).cwiseProduct(tf::to_task(R, target_acceleration)));
+    const Vector6d a = (w + outside).cwiseQuotient(mass);
+    heat += damper.force.dot(damper.far_end * kDt - (v * kDt + 0.5 * a * kDt * kDt));
+    x += v * kDt + 0.5 * a * kDt * kDt;
+    v += a * kDt;
+    return damper;
+  }
+};
+
+}  // namespace
+
+// Without a target twist the damper is the plain one; an arm that moves with its target dissipates nothing in it.
+TEST(EnergyTank, TheDamperIsTheLawsOwn) {
+  std::mt19937 gen(5);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  const Eigen::Matrix3d I = Eigen::Matrix3d::Identity();
+  int bounded = 0;
+  for (int n = 0; n < 5000; ++n) {
+    const et::Gains g = any_gains(gen);
+    const Eigen::Matrix3d R = g.q.toRotationMatrix(), R_base_law = any_rotation(gen).toRotationMatrix();
+    const Vector6d e = any_error(gen), v = any_error(gen, 0.3, 0.5), u_law = any_error(gen, 0.5, 0.5);
+    const Vector6d d = Vector6d::Constant(120.0), clip0 = Vector6d::Constant(0.03);
+    Vector6d e_task;
+    const Vector6d w = tt::impedance_wrench(R, e, g.clip, clip0, g.k, d, v, u_law, &e_task);
+    const Vector6d u_task = tt::clip_share(g.clip, clip0).cwiseProduct(tf::to_task(R, u_law));
+    const et::Damper D = et::damper(R, R_base_law, w, e_task, g.k, d, v, u_task, Vector6d::Zero());
+    // Spring and damper make up the whole wrench.
+    const Vector6d spring = tf::from_task(R_base_law, tf::from_task(R, g.k.cwiseProduct(e_task)));
+    ASSERT_LT((spring + D.force - tf::from_task(R_base_law, w)).cwiseAbs().maxCoeff(), 1e-9);
+    // d |u - v|^2, never negative, with the far end between rest and the target's share.
+    const Vector6d v_base = tf::from_task(R_base_law, v);
+    const double power = D.force.dot(D.far_end - v_base);
+    ASSERT_NEAR(power, 120.0 * (D.far_end - v_base).squaredNorm(), 1e-9);
+    const Vector6d far = tf::to_task(R, tf::to_task(R_base_law, D.far_end));
+    for (int i = 0; i < 6; ++i) {
+      ASSERT_GE(far[i] * (u_task[i] > 0.0 ? 1.0 : -1.0), -1e-12);
+      ASSERT_LE(std::abs(far[i]), std::abs(u_task[i]) + 1e-12);
+      bounded += std::abs(far[i]) < 0.999 * std::abs(u_task[i]);
+    }
+
+    const Vector6d plain = tf::impedance_wrench(R, e, true, g.clip, g.k, d, v, &e_task);
+    const et::Damper P = et::damper(R, I, plain, e_task, g.k, d, v, Vector6d::Zero(), Vector6d::Zero());
+    ASSERT_LT((P.force + d.cwiseProduct(v)).cwiseAbs().maxCoeff(), 1e-9);
+    ASSERT_EQ(P.far_end.cwiseAbs().maxCoeff(), 0.0);
+
+    const Vector6d along = tt::impedance_wrench(
+      R, Vector6d::Zero(), Vector6d::Constant(0.03), clip0, g.k, d, v, v, &e_task);
+    const et::Damper M = et::damper(R, I, along, e_task, g.k, d, v, tf::to_task(R, v), Vector6d::Zero());
+    ASSERT_LT(M.force.cwiseAbs().maxCoeff(), 1e-9);
+  }
+  EXPECT_GT(bounded, 1000);
+}
+
+// The heat credited against the exact work of the held damping force, over random targets, pushes and gains: every
+// credit is positive or zero, and the sum never passes the damper's own at any time. It misses little of it.
+TEST(EnergyTank, TheHeatCreditedNeverExceedsTheDampers) {
+  std::mt19937 gen(6);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  for (const double gain_a : {0.0, 1.0}) {
+    for (int run = 0; run < 40; ++run) {
+      Arm arm;
+      arm.mass << 5.0 + 5.0 * std::abs(u(gen)), 8.0, 11.0, 0.5, 0.6, 0.1;
+      et::DampingWork work;
+      et::Gains g = any_gains(gen);
+      const Vector6d clip0 = Vector6d::Constant(0.03);
+      const Vector6d amplitude = any_error(gen, 0.15, 0.3), push = any_error(gen, 15.0, 1.0);
+      const double omega = 3.0 + 2.0 * u(gen);
+      double credited = 0.0, before = 0.0;
+      for (int n = 0; n < 1600; ++n) {
+        if (n % 200 == 0) {
+          g = any_gains(gen);
+        }
+        const double t = n * kDt;
+        const Vector6d outside = n % 700 < 200 ? push : Vector6d(Vector6d::Zero());
+        before = arm.heat;
+        const Vector6d v = arm.v;
+        const et::Damper damper = arm.cycle(
+          g, clip0, amplitude * std::sin(omega * t), 0.7 * amplitude * omega * std::cos(omega * t),
+          -gain_a * amplitude * omega * omega * std::sin(omega * t), outside, 1.0);
+        const double credit = work.step(v, damper, kDt);
+        ASSERT_GE(credit, 0.0);
+        credited += credit;
+        ASSERT_LE(credited, before + 1e-9);
+      }
+      EXPECT_GT(credited, 0.99 * before);
+    }
+  }
+}
+
+// Random requests, targets and pushes on the simulated arm: the level stays in [0, ceiling], what gain changes add never exceeds
+// the initial level plus the heat credited, and neither does it exceed the level plus the damper's true heat.
+TEST(EnergyTank, GainChangesNeverAddMoreThanTheDampingTookOut) {
+  std::mt19937 gen(7);
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  int held = 0, cycles = 0;
+  for (int run = 0; run < 60; ++run) {
+    Arm arm;
+    arm.mass << 5.0, 8.0, 11.0, 0.5, 0.6, 0.1;
+    const double initial = 0.2 * u(gen);
+    et::EnergyTank t = tank_at(initial);
+    et::DampingWork work;
+    et::Gains asked = any_gains(gen), in_force = asked;
+    t.request(asked, Vector6d::Zero());
+    Vector6d outside = Vector6d::Zero(), target = Vector6d::Zero();
+    double added = 0.0;
+    for (int n = 0; n < 2000; ++n) {
+      if (n % 20 == 0 && u(gen) < 0.5) {
+        asked = any_gains(gen);
+      }
+      if (n % 400 == 0) {
+        target = any_error(gen, 0.08, 0.2);
+        outside = any_error(gen, 20.0, 2.0);
+      }
+      const Vector6d e = target - arm.x;
+      const et::Admission a = t.request(asked, e);
+      added += std::max(et::spring_energy(a.gains, e) - et::spring_energy(in_force, e), 0.0);
+      in_force = a.gains;
+      held += a.held();
+      ++cycles;
+      ASSERT_GE(t.level(), 0.0);
+      ASSERT_LE(t.level(), 0.2);
+      ASSERT_LE(added, initial + t.credited() + 1e-9);
+      ASSERT_LE(added, initial + arm.heat + 1e-9);
+      ASSERT_NEAR(added, t.added(), 1e-9);
+      const Vector6d v = arm.v;
+      const et::Damper damper =
+        arm.cycle(in_force, Vector6d::Constant(0.03), target, Vector6d::Zero(), Vector6d::Zero(), outside, 1.0);
+      t.fill(work.step(v, damper, kDt));
+    }
+  }
+  EXPECT_GT(held, cycles / 20);
+}
