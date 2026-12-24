@@ -73,6 +73,8 @@ It will publish a target joint position which is interpreted as the nullspace ta
 
 Both the joint and Cartesian controllers support **variable stiffness**, where the proportional gains $\mathbf{K}_p$ can be dynamically adjusted at runtime via a dedicated ROS2 topic. This enables adaptive compliance — for example, lowering stiffness during contact-rich phases and increasing it for precise positioning. The variable stiffness range is bounded by configurable minimum and maximum values.
 
+Raising the stiffness while the arm is away from its target adds energy to the virtual spring. With `energy_tank.enabled` the Cartesian controller pays for that energy from a store which only its own damping fills, and holds back what the store cannot pay for; the same holds for a task frame that turns and for an error clip that widens. The gains in force and the store's level are published on `gains_in_force`. The tank bounds what changes of the gains add, not what a moving target puts in. The equations are in `include/crisp_controllers/utils/energy_tank.hpp`.
+
 ## Admittance Control
 
 The admittance controller adds a force-reactive layer on top of the Cartesian impedance controller, enabling compliant interaction with the environment using an external force/torque sensor.

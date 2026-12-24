@@ -140,17 +140,22 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
   // the law's frame from the current end effector orientation every cycle, so it stays put in the base while the
   // hand turns. While R_LT is exactly the identity (no command yet, or "tool" and identity) the plain law below runs.
   task_frame_rotated_ = false;
-  if (params_.use_task_frame) {
-    if (new_target_task_frame_.exchange(false)) {
-      parse_target_task_frame_();
+  if (params_.use_task_frame || params_.energy_tank.enabled) {
+    if (params_.use_task_frame) {
+      if (new_target_task_frame_.exchange(false)) {
+        parse_target_task_frame_();
+      }
+    } else {
+      // The energy tank without a task frame: the command is the law's own frame, which a held turn leaves for a while.
+      task_frame_state_.command(
+        params_.use_local_jacobian ? task_frame::Reference::kTool : task_frame::Reference::kBase,
+        Eigen::Quaterniond::Identity());
     }
     const unsigned int tf_rate = get_update_rate();
     const double tf_dt = tf_rate > 0 ? 1.0 / static_cast<double>(tf_rate) : 0.0;
     const Eigen::Matrix3d R_base_tool = end_effector_pose.rotation();
     task_frame_state_.step(params_.task_frame.max_rate * tf_dt, Eigen::Quaterniond(R_base_tool));
-    task_frame_R_ = task_frame::task_axes_in_law_frame(
-      task_frame_state_.q, task_frame_state_.ref, params_.use_local_jacobian, R_base_tool);
-    task_frame_rotated_ = !task_frame::is_identity(task_frame_R_);
+    set_task_axes_();
   }
 
   // We consider translation and rotation separately to avoid unatural screw
@@ -166,13 +171,16 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
       pinocchio::log3(desired_orientation_ * end_effector_pose.rotation().transpose());
   }
 
-  if (params_.limit_error) {
+  if (params_.limit_error || params_.energy_tank.enabled) {
     if (use_topic_error_clip_) {
       // Per-axis clip from the topic (already clamped to [0, max]) replaces the parameters while received.
       max_delta_ = topic_error_clip_;
     } else {
       max_delta_ << params_.task.error_clip.x, params_.task.error_clip.y, params_.task.error_clip.z,
         params_.task.error_clip.rx, params_.task.error_clip.ry, params_.task.error_clip.rz;
+    }
+    if (params_.energy_tank.enabled) {
+      apply_energy_tank_();
     }
     if (!task_frame_rotated_) {
       error = error.cwiseMax(-max_delta_).cwiseMin(max_delta_);
@@ -195,7 +203,8 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     Mx = pseudo_inverse(Mx_inv, params_.operational_space_regularization);
   }
 
-  const bool velocity_error = params_.use_target_twist && params_.limit_error;
+  const bool limit_error = params_.limit_error || params_.energy_tank.enabled;
+  const bool velocity_error = params_.use_target_twist && limit_error;
   const bool inertia_term = velocity_error && params_.acceleration_feedforward > 0.0;
   if (use_topic_damping_ratio_ || inertia_term) {
     update_effective_mass_();
@@ -243,7 +252,7 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
       }
     } else {
       task_wrench_ = task_frame::impedance_wrench(
-        task_frame_R_, error, params_.limit_error, max_delta_, stiffness.diagonal(), damping.diagonal(), twist,
+        task_frame_R_, error, limit_error, max_delta_, stiffness.diagonal(), damping.diagonal(), twist,
         &task_error_);
     }
     if (params_.use_operational_space) {
@@ -255,6 +264,11 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     tau_task << J.transpose() * Mx * (stiffness * error - damping * (J * dq));
   } else {
     tau_task << J.transpose() * (stiffness * error - damping * (J * dq));
+  }
+
+  if (params_.energy_tank.enabled) {
+    fill_energy_tank_();
+    publish_energy_tank_(time);
   }
 
   if (model_.nq != model_.nv) {
@@ -696,6 +710,32 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
     acceleration_sub_.reset();
   }
 
+  energy_tank_publisher_.reset();
+  if (params_.energy_tank.enabled) {
+    const auto & tank = params_.energy_tank;
+    if (!params_.limit_error || params_.use_operational_space) {
+      RCLCPP_ERROR(get_node()->get_logger(),
+        "energy_tank needs limit_error and is not available with use_operational_space: it counts the clipped spring's energy.");
+      return CallbackReturn::ERROR;
+    }
+    if (!(tank.floor_j < tank.ceiling_j) || tank.initial_j > tank.ceiling_j) {
+      RCLCPP_ERROR(get_node()->get_logger(),
+        "energy_tank: floor_j %.3f must be below ceiling_j %.3f, and initial_j %.3f not above it.",
+        tank.floor_j, tank.ceiling_j, tank.initial_j);
+      return CallbackReturn::ERROR;
+    }
+    const auto tank_topic = tank.topic.empty() ? std::string("gains_in_force") : tank.topic;
+    energy_tank_publisher_ =
+      std::make_shared<realtime_tools::RealtimePublisher<std_msgs::msg::Float64MultiArray>>(
+        get_node()->create_publisher<std_msgs::msg::Float64MultiArray>(tank_topic, rclcpp::QoS(1)));
+    energy_tank_msg_.data.assign(21, 0.0);
+    RCLCPP_INFO(get_node()->get_logger(),
+      "Energy tank ON: initial %.3f J, ceiling %.3f J, floor %.3f J; gains in force on %s at %.0f Hz",
+      tank.initial_j, tank.ceiling_j, tank.floor_j, tank_topic.c_str(), tank.publish_rate);
+  } else {
+    RCLCPP_INFO(get_node()->get_logger(), "Energy tank OFF (energy_tank.enabled false): gain changes apply at once");
+  }
+
   // Initialize all control vectors with appropriate dimensions
   tau_task = Eigen::VectorXd::Zero(model_.nv);
   tau_joint_limits = Eigen::VectorXd::Zero(model_.nv);
@@ -779,6 +819,8 @@ void CartesianController::setStiffnessAndDamping() {
       stiffness(i, i) = std::clamp(stiffness(i, i), 0.0, max_k_rot);
     }
   }
+
+  requested_stiffness_ = stiffness.diagonal();
 
   damping.setZero();
   // For each axis, use explicit damping if > 0, otherwise compute from stiffness
@@ -870,6 +912,14 @@ CartesianController::on_activate(const rclcpp_lifecycle::State & /*previous_stat
   target_acceleration_.setZero();
   target_acceleration_time_.reset();
   desired_acceleration_.setZero();
+  energy_tank_.reset(params_.energy_tank.initial_j, params_.energy_tank.ceiling_j, params_.energy_tank.floor_j);
+  damping_work_.reset();
+  energy_tank_publish_time_.reset();
+  std::fill(energy_tank_msg_.data.begin(), energy_tank_msg_.data.end(), 0.0);
+  if (params_.energy_tank.enabled && !params_.use_task_frame) {
+    task_frame_state_.ref = params_.use_local_jacobian ? task_frame::Reference::kTool : task_frame::Reference::kBase;
+    task_frame_state_.q = Eigen::Quaterniond::Identity();
+  }
 
   RCLCPP_INFO(get_node()->get_logger(), "Controller activated.");
   return CallbackReturn::SUCCESS;
@@ -1177,6 +1227,106 @@ void CartesianController::update_damping_from_ratio_() {
     effective_mass_[3], effective_mass_[4], effective_mass_[5],
     d[0], d[1], d[2], d[3], d[4], d[5], damping_guard_scale_,
     max_delta_[0], max_delta_[1], max_delta_[2], max_delta_[3], max_delta_[4], max_delta_[5]);
+}
+
+void CartesianController::set_task_axes_() {
+  task_frame_R_ = task_frame::task_axes_in_law_frame(
+    task_frame_state_.q, task_frame_state_.ref, params_.use_local_jacobian, end_effector_pose.rotation());
+  task_frame_rotated_ = !task_frame::is_identity(task_frame_R_);
+}
+
+void CartesianController::apply_energy_tank_() {
+  using task_frame::Reference;
+  const Eigen::Quaterniond q_base_tool(end_effector_pose.rotation());
+  auto & frame = task_frame_state_;
+
+  energy_tank::Gains requested;
+  requested.q = task_frame::change_reference(frame.q, frame.ref, Reference::kBase, q_base_tool);
+  requested.k = requested_stiffness_;
+  requested.clip = max_delta_;
+  task_frame::Vector6d error_base = error;
+  if (params_.use_local_jacobian) {
+    error_base = task_frame::from_task(end_effector_pose.rotation(), error_base);
+  }
+
+  admission_ = energy_tank_.request(requested, error_base);
+  stiffness.diagonal() = admission_.gains.k;
+  max_delta_ = admission_.gains.clip;
+  if (admission_.held()) {
+    // The turn that passed becomes the frame in use, from which the next cycle turns on toward the command.
+    frame.q = task_frame::change_reference(admission_.gains.q, Reference::kBase, frame.ref, q_base_tool);
+    set_task_axes_();
+  }
+}
+
+void CartesianController::fill_energy_tank_() {
+  const unsigned int rate = get_update_rate();
+  if (rate == 0) {
+    return;
+  }
+  const Eigen::Matrix3d R_base_tool = end_effector_pose.rotation();
+  const Eigen::Matrix3d R_base_law = params_.use_local_jacobian ? R_base_tool : Eigen::Matrix3d(Eigen::Matrix3d::Identity());
+  const task_frame::Vector6d k = stiffness.diagonal(), d = damping.diagonal();
+  const task_frame::Vector6d twist = J * dq;
+
+  // What the law pushed with besides the spring and the damping of the arm's own velocity, before its force bound.
+  task_frame::Vector6d target = task_frame::Vector6d::Zero(), inertia = task_frame::Vector6d::Zero();
+  if (params_.use_target_twist) {
+    const auto & clip = params_.task.error_clip;
+    task_frame::Vector6d configured_clip;
+    configured_clip << clip.x, clip.y, clip.z, clip.rx, clip.ry, clip.rz;
+    const task_frame::Vector6d share = target_twist::clip_share(max_delta_, configured_clip);
+    const auto along_axes = [&](const task_frame::Vector6d & v_base) -> task_frame::Vector6d {
+      return share.cwiseProduct(task_frame::to_task(
+        task_frame_R_, target_twist::in_law_frame(v_base, params_.use_local_jacobian, R_base_tool)));
+    };
+    target = params_.twist_feedforward * along_axes(desired_twist_);
+    inertia = params_.acceleration_feedforward * effective_mass_.cwiseProduct(along_axes(desired_acceleration_));
+  }
+
+  energy_tank::Damper damper;
+  if (task_frame_rotated_ || params_.use_target_twist) {
+    damper = energy_tank::damper(task_frame_R_, R_base_law, task_wrench_, task_error_, k, d, twist, target, inertia);
+  } else {
+    damper.force = -task_frame::from_task(R_base_law, d.cwiseProduct(twist));
+  }
+  energy_tank_.fill(
+    damping_work_.step(task_frame::from_task(R_base_law, twist), damper, 1.0 / static_cast<double>(rate)));
+}
+
+void CartesianController::publish_energy_tank_(const rclcpp::Time & time) {
+  auto & data = energy_tank_msg_.data;
+  data[17] = std::max(data[17], admission_.pending);
+  data[18] = admission_.held() ? 1.0 : data[18];
+  if (energy_tank_publish_time_ &&
+      (time - *energy_tank_publish_time_).seconds() < 1.0 / params_.energy_tank.publish_rate) {
+    return;
+  }
+  for (int i = 0; i < 6; ++i) {
+    data[i] = admission_.gains.k[i];
+    data[6 + i] = admission_.gains.clip[i];
+  }
+  const Eigen::Quaterniond & axes = admission_.gains.q;
+  data[12] = axes.x();
+  data[13] = axes.y();
+  data[14] = axes.z();
+  data[15] = axes.w();
+  data[16] = energy_tank_.level();
+  data[19] = energy_tank_.added();
+  data[20] = energy_tank_.credited();
+#if REALTIME_TOOLS_NEW_API
+  const bool sent = energy_tank_publisher_->try_publish(energy_tank_msg_);
+#else
+  const bool sent = energy_tank_publisher_->trylock();
+  if (sent) {
+    energy_tank_publisher_->msg_ = energy_tank_msg_;
+    energy_tank_publisher_->unlockAndPublish();
+  }
+#endif
+  if (sent) {
+    energy_tank_publish_time_ = time;
+    data[17] = data[18] = 0.0;
+  }
 }
 
 void CartesianController::log_debug_info(const rclcpp::Time & time) {

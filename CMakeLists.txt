@@ -237,6 +237,18 @@ if(BUILD_TESTING)
     Eigen3::Eigen
   )
 
+  # The controller itself on a bench of its own, driven through its private buffers. Needs the interface classes of Jazzy.
+  if(rclcpp_VERSION VERSION_GREATER_EQUAL 28)
+    ament_add_gtest(test_cartesian_controller_energy_tank
+      tests/test_cartesian_controller_energy_tank.cpp
+    )
+    target_compile_options(test_cartesian_controller_energy_tank PRIVATE -fno-access-control)
+    target_link_libraries(test_cartesian_controller_energy_tank
+      ${PROJECT_NAME}
+      cartesian_controller_parameters
+    )
+  endif()
+
   ament_add_gtest(test_filters
     tests/test_filters.cpp
   )

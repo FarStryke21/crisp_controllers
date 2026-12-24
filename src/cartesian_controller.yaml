@@ -480,6 +480,46 @@ cartesian_controller:
       validation:
         bounds<>: [0.01, 10.0]
 
+  energy_tank:
+    enabled:
+      type: bool
+      default_value: false
+      read_only: true
+      description: "Energy tank (default false: the law is unchanged). With true, a change of the stiffness, the frame it is read in or the error clip that adds energy to the virtual spring at the present pose error is paid from a store that only the law's damping fills; what the store cannot pay for is held back and tried again every cycle. Decreases always pass. It acts on the values the controller would apply, whoever asked for them (topics or parameters), after the frame's rate limit, translation and rotation together. The energy of a moving pose target is not charged. Until the first cycle after activation has set the gains nothing is charged. Needs limit_error, and keeps the clip on while the controller runs; not available with use_operational_space, whose task force is not the spring's. See include/crisp_controllers/utils/energy_tank.hpp. Read only: set at configure."
+    initial_j:
+      type: double
+      default_value: 0.1
+      read_only: true
+      description: "Level [J] at each activation. Between 0 and ceiling_j."
+      validation:
+        bounds<>: [0.0, 100.0]
+    ceiling_j:
+      type: double
+      default_value: 0.2
+      read_only: true
+      description: "Largest level [J]; the damping's energy beyond it is lost to the tank. ceiling_j - floor_j is the most that gain changes can add at once."
+      validation:
+        bounds<>: [0.0, 100.0]
+    floor_j:
+      type: double
+      default_value: 0.02
+      read_only: true
+      description: "Level [J] down to which a change is paid for. Below ceiling_j."
+      validation:
+        bounds<>: [0.0, 100.0]
+    topic:
+      type: string
+      default_value: "gains_in_force"
+      read_only: true
+      description: "Topic of the gains in force and the tank's state (std_msgs/Float64MultiArray, 21 elements): [0-5] stiffness [x, y, z, rx, ry, rz] along and about the axes in use, [6-11] error clip (m, rad), [12-15] those axes in the base frame as a quaternion [x, y, z, w], [16] tank level [J], [17] pending share of the change asked for (0: all in force), [18] 1 while a change is held back, else 0, [19] energy added by gain changes since activation [J], [20] damping energy credited since activation [J]. Between two messages held is remembered: 1 if any cycle since the last message was held, and the pending share is then the largest."
+    publish_rate:
+      type: double
+      default_value: 50.0
+      read_only: true
+      description: "Rate [Hz] of that topic."
+      validation:
+        bounds<>: [1.0, 1000.0]
+
   enable_introspection:
     type: bool
     default_value: false

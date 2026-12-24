@@ -25,6 +25,7 @@
 #include <pinocchio/multibody/fwd.hpp>
 #include <rclcpp/rclcpp.hpp>
 
+#include <crisp_controllers/utils/energy_tank.hpp>
 #include <crisp_controllers/utils/ros2_version.hpp>
 #include <crisp_controllers/utils/target_twist.hpp>
 #include <crisp_controllers/utils/task_frame.hpp>
@@ -37,6 +38,7 @@
 
 #include <sensor_msgs/msg/joint_state.hpp>
 #include "realtime_tools/realtime_buffer.hpp"
+#include "realtime_tools/realtime_publisher.hpp"
 
 using CallbackReturn = rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
 
@@ -198,6 +200,21 @@ private:
   /** @brief The target acceleration for this cycle (acceleration_feedforward), by the target twist's rules. */
   void update_desired_acceleration_(const rclcpp::Time & time);
 
+  /** @brief The task axes in the law's frame for the frame in use now (task_frame_R_, task_frame_rotated_). */
+  void set_task_axes_();
+
+  /**
+   * @brief Passes this cycle's stiffness, frame and clip through the energy tank (energy_tank.enabled) and puts what it lets
+   * through in their place: stiffness, max_delta_, task_frame_state_ and the task axes. Needs the unclipped error.
+   */
+  void apply_energy_tank_();
+
+  /** @brief Fills the energy tank with the heat of the cycle that ends now and takes note of this cycle's damper. */
+  void fill_energy_tank_();
+
+  /** @brief Publishes the gains in force and the tank's state at energy_tank.publish_rate. */
+  void publish_energy_tank_(const rclcpp::Time & time);
+
   bool new_target_pose_;
   bool new_target_joint_;
   bool new_target_wrench_;
@@ -257,6 +274,19 @@ private:
   task_frame::Vector6d desired_acceleration_ = task_frame::Vector6d::Zero();
   /** @brief The impedance wrench in the law's frame (task-frame law or target twist) */
   task_frame::Vector6d task_wrench_ = task_frame::Vector6d::Zero();
+
+  /** @brief The energy tank that pays for changes of the gains (energy_tank.enabled; utils/energy_tank.hpp) */
+  energy_tank::EnergyTank energy_tank_;
+  /** @brief The heat of the law's damping element, which fills the tank */
+  energy_tank::DampingWork damping_work_;
+  /** @brief What the tank let through on this cycle */
+  energy_tank::Admission admission_;
+  /** @brief The stiffness asked for by the topic or the parameters, clamped; `stiffness` is the one in force */
+  task_frame::Vector6d requested_stiffness_ = task_frame::Vector6d::Zero();
+  /** @brief The gains in force and the tank's state, sent from outside the control loop */
+  std::shared_ptr<realtime_tools::RealtimePublisher<std_msgs::msg::Float64MultiArray>> energy_tank_publisher_;
+  std_msgs::msg::Float64MultiArray energy_tank_msg_;
+  std::optional<rclcpp::Time> energy_tank_publish_time_;
 
   /** @brief Target position in Cartesian space */
   Eigen::Vector3d target_position_;
