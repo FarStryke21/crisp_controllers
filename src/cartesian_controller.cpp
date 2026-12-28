@@ -206,10 +206,10 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
   const bool limit_error = params_.limit_error || params_.energy_tank.enabled;
   const bool velocity_error = params_.use_target_twist && limit_error;
   const bool inertia_term = velocity_error && params_.acceleration_feedforward > 0.0;
-  if (use_topic_damping_ratio_ || inertia_term) {
+  if (use_damping_ratio_ || inertia_term) {
     update_effective_mass_();
   }
-  if (use_topic_damping_ratio_) {
+  if (use_damping_ratio_) {
     // Damping from per-axis ratios on the current stiffness and effective mass (J is in the controller's frame).
     update_damping_from_ratio_();
   }
@@ -463,7 +463,7 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
   Minv_Jt_ = Eigen::MatrixXd::Zero(model_.nv, 6);
   Lambda_inv_.setIdentity();
   effective_mass_.setOnes();
-  topic_damping_ratio_.setOnes();
+  damping_ratio_.setConstant(params_.task.damping_ratio);
   topic_error_clip_.setZero();
   damping_guard_scale_ = 1.0;
 
@@ -475,7 +475,7 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
   new_target_stiffness_ = false;
   use_topic_stiffness_ = false;
   new_target_damping_ratio_ = false;
-  use_topic_damping_ratio_ = false;
+  use_damping_ratio_ = params_.task.damping_ratio > 0.0;
   new_target_error_clip_ = false;
   use_topic_error_clip_ = false;
   new_target_task_frame_ = false;
@@ -1024,16 +1024,16 @@ void CartesianController::parse_target_damping_ratio_() {
         "Damping ratio[%d]=%.3f out of [%.2f, %.2f], clamping.", i, v, lo, hi);
       v = std::clamp(v, lo, hi);
     }
-    topic_damping_ratio_[i] = v;
+    damping_ratio_[i] = v;
   }
-  if (!use_topic_damping_ratio_) {
+  if (!use_damping_ratio_) {
     RCLCPP_INFO(get_node()->get_logger(),
       "First damping ratio received: [%.2f, %.2f, %.2f, %.2f, %.2f, %.2f]; damping now follows "
       "2 ratio sqrt(k m) on the effective mass.",
-      topic_damping_ratio_[0], topic_damping_ratio_[1], topic_damping_ratio_[2],
-      topic_damping_ratio_[3], topic_damping_ratio_[4], topic_damping_ratio_[5]);
+      damping_ratio_[0], damping_ratio_[1], damping_ratio_[2],
+      damping_ratio_[3], damping_ratio_[4], damping_ratio_[5]);
   }
-  use_topic_damping_ratio_ = true;
+  use_damping_ratio_ = true;
 }
 
 void CartesianController::parse_target_error_clip_() {
@@ -1195,7 +1195,7 @@ void CartesianController::update_damping_from_ratio_() {
   Eigen::Matrix<double, 6, 1> d;
   for (int i = 0; i < 6; ++i) {
     const double k = std::max(stiffness(i, i), 0.0);
-    d[i] = 2.0 * topic_damping_ratio_[i] * std::sqrt(k * effective_mass_[i]);
+    d[i] = 2.0 * damping_ratio_[i] * std::sqrt(k * effective_mass_[i]);
   }
 
   // Sampled-damping guard: the damper alone gives a joint-space update dq <- (I - dt M^-1 J^T D J) dq per cycle;
@@ -1220,8 +1220,8 @@ void CartesianController::update_damping_from_ratio_() {
     "Damping ratio rule: ratio [%.2f %.2f %.2f %.2f %.2f %.2f], k [%.1f %.1f %.1f %.2f %.2f %.2f], "
     "m [%.3f %.3f %.3f %.4f %.4f %.4f], d [%.2f %.2f %.2f %.3f %.3f %.3f], guard %.3f, "
     "clip [%.4f %.4f %.4f %.3f %.3f %.3f]",
-    topic_damping_ratio_[0], topic_damping_ratio_[1], topic_damping_ratio_[2],
-    topic_damping_ratio_[3], topic_damping_ratio_[4], topic_damping_ratio_[5],
+    damping_ratio_[0], damping_ratio_[1], damping_ratio_[2],
+    damping_ratio_[3], damping_ratio_[4], damping_ratio_[5],
     stiffness(0, 0), stiffness(1, 1), stiffness(2, 2), stiffness(3, 3), stiffness(4, 4), stiffness(5, 5),
     effective_mass_[0], effective_mass_[1], effective_mass_[2],
     effective_mass_[3], effective_mass_[4], effective_mass_[5],

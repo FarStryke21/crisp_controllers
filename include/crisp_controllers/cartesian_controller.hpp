@@ -221,7 +221,7 @@ private:
   bool new_target_stiffness_ = false;
   bool use_topic_stiffness_ = false;
   bool new_target_damping_ratio_ = false;
-  bool use_topic_damping_ratio_ = false;
+  bool use_damping_ratio_ = false;
   bool new_target_error_clip_ = false;
   bool use_topic_error_clip_ = false;
 
@@ -318,8 +318,8 @@ private:
   Eigen::MatrixXd damping = Eigen::MatrixXd::Zero(6, 6);
   /** @brief Topic-provided stiffness matrix (6x6 diagonal) */
   Eigen::Matrix<double, 6, 6> topic_stiffness_ = Eigen::Matrix<double, 6, 6>::Zero();
-  /** @brief Topic-provided damping ratios [x, y, z, rx, ry, rz] */
-  Eigen::Matrix<double, 6, 1> topic_damping_ratio_ = Eigen::Matrix<double, 6, 1>::Ones();
+  /** @brief Damping ratios in force [x, y, z, rx, ry, rz] (task.damping_ratio or the topic) */
+  Eigen::Matrix<double, 6, 1> damping_ratio_ = Eigen::Matrix<double, 6, 1>::Ones();
   /** @brief Topic-provided error clip [x, y, z, rx, ry, rz] (m, rad) */
   Eigen::Matrix<double, 6, 1> topic_error_clip_ = Eigen::Matrix<double, 6, 1>::Zero();
   /** @brief Clamped diagonal of the operational-space inertia (damping-ratio rule, inertia term) */

@@ -247,6 +247,14 @@ if(BUILD_TESTING)
       ${PROJECT_NAME}
       cartesian_controller_parameters
     )
+    ament_add_gtest(test_cartesian_controller_damping
+      tests/test_cartesian_controller_damping.cpp
+    )
+    target_compile_options(test_cartesian_controller_damping PRIVATE -fno-access-control)
+    target_link_libraries(test_cartesian_controller_damping
+      ${PROJECT_NAME}
+      cartesian_controller_parameters
+    )
   endif()
 
   ament_add_gtest(test_filters

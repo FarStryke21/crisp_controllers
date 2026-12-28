@@ -25,6 +25,12 @@ cartesian_controller:
       bounds<>: [0.001, 1.0]
 
   task:
+    damping_ratio:
+      type: double
+      default_value: -1.0
+      description: "Damping ratio of all six axes, in force from the first cycle: the damping of axis i is 2 ratio sqrt(k_i m_i), recomputed every cycle from the stiffness in use and the effective mass or inertia along that axis (see variable_damping_ratio); d_pos_* and d_rot_* are then not read, and a message on variable_damping_ratio.topic replaces the ratio. Negative: d_pos_* and d_rot_* until the first such message."
+      validation:
+        bounds<>: [-1.0, 10.0]
     k_pos_x:
       type: double
       default_value: 500.0
@@ -363,7 +369,7 @@ cartesian_controller:
     topic:
       type: string
       default_value: "target_damping_ratio"
-      description: "Topic for per-axis damping ratios while running (std_msgs/Float64MultiArray, 6 elements: [x, y, z, rx, ry, rz], in the controller's frame: the end effector's with use_local_jacobian, else the base's). Until the first message the damping comes from the task parameters as before. After it, the damping of axis i is 2 ratio_i sqrt(k_i m_i), recomputed every cycle: k_i the stiffness in use, m_i the diagonal of the operational-space inertia (J M^-1 J^T)^-1 at the current configuration (1 with use_operational_space, whose law already divides by it). Only one publisher is accepted, as for the other command topics."
+      description: "Topic for per-axis damping ratios while running (std_msgs/Float64MultiArray, 6 elements: [x, y, z, rx, ry, rz], in the controller's frame: the end effector's with use_local_jacobian, else the base's). Until the first message the ratio is task.damping_ratio, and without one the damping comes from the task parameters. With a ratio the damping of axis i is 2 ratio_i sqrt(k_i m_i), recomputed every cycle: k_i the stiffness in use, m_i the diagonal of the operational-space inertia (J M^-1 J^T)^-1 at the current configuration (1 with use_operational_space, whose law already divides by it). Only one publisher is accepted, as for the other command topics."
     min:
       type: double
       default_value: 0.1
@@ -441,7 +447,7 @@ cartesian_controller:
 
   twist_feedforward:
     type: double
-    default_value: 0.7
+    default_value: 1.0
     description: "The share of the target's velocity in the velocity error (use_target_twist): 0 is the plain law, 1 the full velocity error (no steady lag behind a moving target)."
     validation:
       bounds<>: [0.0, 1.0]
