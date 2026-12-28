@@ -447,7 +447,7 @@ cartesian_controller:
 
   twist_feedforward:
     type: double
-    default_value: 1.0
+    default_value: 0.7
     description: "The share of the target's velocity in the velocity error (use_target_twist): 0 is the plain law, 1 the full velocity error (no steady lag behind a moving target)."
     validation:
       bounds<>: [0.0, 1.0]
