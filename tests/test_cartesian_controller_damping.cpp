@@ -31,3 +31,11 @@ TEST(CartesianControllerDamping, TheDampingFollowsTheStiffnessInUse) {
     EXPECT_NEAR(c.damping(i, i), 2.0 * 1.13 * std::sqrt(c.stiffness(i, i) * c.effective_mass_[i]), 1e-9) << "axis " << i;
   }
 }
+
+int main(int argc, char ** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  rclcpp::init(argc, argv);
+  const int result = RUN_ALL_TESTS();
+  rclcpp::shutdown();
+  return result;
+}
