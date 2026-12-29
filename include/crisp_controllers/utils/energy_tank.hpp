@@ -14,15 +14,22 @@
  * Translation and rotation share one budget. A frame that turns with the hand turns the matrix in the base, and is
  * charged for it like a commanded turn.
  *
+ * Price. A change is charged its price P. Under the clipped-spring pricing (the default) P = dV, the energy it adds. Under
+ * the full-stretch pricing a rise is priced at the whole stretch between the target and the hand, not the clipped one:
+ *     P = max(dV, dW),   W(R, k; e_B) = e^T K e / 2 = sum_i k_i e_i^2 / 2,
+ * so a stiffness rise dk at an error e costs dk e^2 / 2 (beyond the clip more than the dk c (|e| - c / 2) it adds, since
+ * the difference is dk (|e| - c)^2 / 2), and a rise of the clip, which W does not see, still costs what it adds. P >= dV
+ * either way, so what follows holds for dV too. When the target runs far ahead, rises are refused more.
+ *
  * The gate (admit). With the budget B, the store's level at this cycle:
- *   1. dV of the whole change <= B: all of it passes. If dV > 0 it is paid, if dV <= 0 nothing is given back.
- *   2. Otherwise (a hold), with V_0 the energy of the gains in force:
- *      a. every stiffness and every force limit f_i = k_i c_i that falls, falls as asked (V falls with each of them,
- *         so a fall costs nothing; how fast the stiffness falls is the business of whoever asks for it);
- *      b. the frame turns along the geodesic by the largest fraction that keeps V <= V_0 + B;
- *      c. the stiffnesses and force limits that rise go the largest common fraction s of their way with V <= V_0 + B.
- *         V rises with each of them, so s is unique.
- *      Both fractions are found by kBisections halvings, and the end kept is the one within the budget. Along a turn V may
+ *   1. P of the whole change <= B: all of it passes. If P > 0 it is paid, if P <= 0 nothing is given back.
+ *   2. Otherwise (a hold), P measured from the gains in force:
+ *      a. every stiffness and every force limit f_i = k_i c_i that falls, falls as asked (V and W fall or stay with
+ *         each of them, so a fall costs nothing; how fast the stiffness falls is the business of whoever asks for it);
+ *      b. the frame turns along the geodesic by the largest fraction that keeps P <= B;
+ *      c. the stiffnesses and force limits that rise go the largest common fraction s of their way with P <= B.
+ *         V and W rise with each of them, so P does and s is unique.
+ *      Both fractions are found by kBisections halvings, and the end kept is the one within the budget. Along a turn P may
  *      cross the budget more than once; then what is found is one of the crossings, not always the last. What is left is
  *      asked for again on the next cycle. No more than B is paid, so no cycle adds more than the store holds, and the
  *      store never holds more than its ceiling.
@@ -31,20 +38,23 @@
  * The matrix keeps the eigenvalues k_i, each between its old and its requested value, on orthogonal axes, so it stays
  * symmetric and positive definite where both ends are.
  *
- * Filling (DampingWork). The law's force besides the spring, f_d = D (u - v) + m a, is a damper between the arm (velocity v)
- * and a point that moves at u, the share of the target's velocity that the law passes on (0 without a target twist), plus
- * the inertia term; D is the damping matrix, symmetric and positive semi-definite, diagonal for the per-axis design. Where
- * the law's force bound cuts the target's terms, it cuts them by one factor per axis; u is the velocity left, the target's
- * velocity times those factors. For a full D the force the bound leaves on an axis is then not exactly D (u - v): the
- * difference is counted with the inertia term, as a force of the operator's. The damper turns (u - v)^T D (u - v) into
- * heat. This is the power counted, for this reason. Let the operator's power be what the target does at the far ends of
- * the two elements, f_s v_target + f_d u (and the inertia term's m a v). Then
+ * Filling (DampingWork). The law's force besides the spring is g + f_a: f_a the inertia term as the law computed it, and g
+ * the force the law actually applies besides the two, after its force bound. g is a damper between the arm (velocity v)
+ * and a point that moves at u = v + D^-1 g; D is the damping matrix, symmetric and positive semi-definite, diagonal for the
+ * per-axis design. Where the bound does not cut, g = D (u_d - v) with u_d the share of the target's velocity that the law
+ * passes on (0 without a target twist), so u = u_d. The damper turns
+ *     g^T (u - v) = g^T D^-1 g = (u - v)^T D (u - v)
+ * into heat, a function of the force applied alone, continuous in it, and the same for a diagonal or a full D. An axis i
+ * with D_ii = 0 has a zero row and column (D is positive semi-definite) and holds no damper: what force the law applies
+ * there is not credited. This is the power counted, for this reason. Let the operator's power be what the target does at
+ * the far ends of the elements, f_s v_target + g u (and the inertia term's f_a v). Then
  *     power into the arm + dV/dt = operator's power + (energy added by gain changes) - (u - v)^T D (u - v),
  * so if gain changes are paid from that heat, the arm and its spring never receive more than the operator put in, plus the
  * tank's initial level. The controller starts the store full at its ceiling (energy_tank.start_full): one release of the
- * ceiling at once is accepted, at any time, and never more; or empty, so that every change is paid by heat first. v^T D v would be wrong: an arm that moves with its target loses nothing in the damper, yet
- * v^T D v is large. (v_target - v)^T D (v_target - v) would be wrong where the law passes on only a share of the target's velocity.
- * The force is held over a cycle while v changes, so the heat of a cycle is f_d . (u - (v_n + v_n+1) / 2) dt: it is counted
+ * ceiling at once is accepted, at any time, and never more; or empty, so that every change is paid by heat first. v^T D v
+ * would be wrong: an arm that moves with its target loses nothing in the damper, yet v^T D v is large.
+ * (v_target - v)^T D (v_target - v) would be wrong where the law passes on only a share of the target's velocity.
+ * The force is held over a cycle while v changes, so the heat of a cycle is g . (u - (v_n + v_n+1) / 2) dt: it is counted
  * one cycle later, when v_n+1 is known. A cycle in which the held force works the other way counts as a debt, which later
  * heat pays off before the tank sees any. So the total credited never falls and never exceeds the damper's.
  */
@@ -53,6 +63,7 @@
 #include <cmath>
 #include <optional>
 
+#include <Eigen/Cholesky>
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
@@ -80,10 +91,21 @@ inline double spring_energy(const Gains & g, const Vector6d & error_base) {
   return (g.k.array() * a.array() * (e.array() - 0.5 * a.array())).sum();
 }
 
+/** @brief W(R, k; e_B) = e^T K e / 2 in J, the spring's energy at the whole stretch, for the unclipped error in the base. */
+inline double stretch_energy(const Gains & g, const Vector6d & error_base) {
+  return 0.5 * g.k.dot(task_frame::to_task(g.q.toRotationMatrix(), error_base).cwiseAbs2());
+}
+
+/** @brief How a change of gains is priced (see the file comment). */
+enum class Pricing {
+  kClippedSpring,  ///< P = dV
+  kFullStretch,    ///< P = max(dV, dW)
+};
+
 /** @brief What the gate let through. */
 struct Admission {
   Gains gains;           ///< the gains to apply
-  double paid = 0.0;     ///< J, the energy they add, never negative
+  double paid = 0.0;     ///< J, their price, never negative
   double pending = 0.0;  ///< the share of the turn or of the rise, the larger, that did not pass (0: all passed)
   bool held() const { return pending > 0.0; }
 };
@@ -108,24 +130,30 @@ double largest_fraction(const Condition & within) {
  * @param requested the gains asked for on this one
  * @param error_base the unclipped pose error in the base on this cycle
  * @param budget J, not negative
- * An energy that is not finite (an error or a request that is not) lets nothing pass.
+ * A price that is not finite (an error or a request that is not) lets nothing pass.
  */
-inline Admission admit(const Gains & in_force, const Gains & requested, const Vector6d & error_base, double budget) {
+inline Admission admit(
+  const Gains & in_force, const Gains & requested, const Vector6d & error_base, double budget,
+  Pricing pricing = Pricing::kClippedSpring) {
   Admission out;
-  const double v0 = spring_energy(in_force, error_base);
-  const double added = spring_energy(requested, error_base) - v0;
-  if (!std::isfinite(added)) {
+  const double v0 = spring_energy(in_force, error_base), w0 = stretch_energy(in_force, error_base);
+  const auto price = [&](const Gains & g) {
+    const double added = spring_energy(g, error_base) - v0;
+    return pricing == Pricing::kFullStretch ? std::max(added, stretch_energy(g, error_base) - w0) : added;
+  };
+  const double whole = price(requested);
+  if (!std::isfinite(whole)) {
     out.gains = in_force;
     out.pending = 1.0;
     return out;
   }
-  if (added <= budget) {
+  if (whole <= budget) {
     out.gains = requested;
-    out.paid = std::max(added, 0.0);
+    out.paid = std::max(whole, 0.0);
     return out;
   }
 
-  const auto within = [&](const Gains & g) { return spring_energy(g, error_base) - v0 <= budget; };
+  const auto within = [&](const Gains & g) { return price(g) <= budget; };
   const Vector6d f0 = in_force.k.cwiseProduct(in_force.clip), f1 = requested.k.cwiseProduct(requested.clip);
   const Vector6d k_low = in_force.k.cwiseMin(requested.k), f_low = f0.cwiseMin(f1);
   const auto risen = [&](const Eigen::Quaterniond & q, double s) {
@@ -153,7 +181,7 @@ inline Admission admit(const Gains & in_force, const Gains & requested, const Ve
   const Eigen::Quaterniond q = turned(turn);
   const double rise = largest_fraction([&](double s) { return within(risen(q, s)); });
   out.gains = risen(q, rise);
-  out.paid = std::max(spring_energy(out.gains, error_base) - v0, 0.0);
+  out.paid = std::max(price(out.gains), 0.0);
   out.pending = 1.0 - std::min(turn, rise);
   return out;
 }
@@ -165,7 +193,9 @@ struct Damper {
 };
 
 /**
- * @brief The damping element of a wrench that the law has computed.
+ * @brief The damping element of a wrench that the law has computed: g, the force besides the spring and the inertia term,
+ * and the far end u = v + D^-1 g (see the file comment). Axes with D_ii = 0 hold no damper; where the rest of D is not
+ * positive definite nothing is a damper.
  * @param R the axes the values are read along, in the law's frame
  * @param R_base_law the law's frame in the base
  * @param wrench_law the law's wrench, spring included
@@ -173,22 +203,39 @@ struct Damper {
  * @param k the stiffness values
  * @param D the damping matrix along and about the axes of R
  * @param twist_law the end effector's twist
- * @param u_task the target's velocity as the law uses it before its force bound, along the axes of R
  * @param inertia_task the inertia term's force before the bound, along the axes of R
  */
 inline Damper damper(
   const Eigen::Matrix3d & R, const Eigen::Matrix3d & R_base_law, const Vector6d & wrench_law, const Vector6d & error_task,
-  const Vector6d & k, const task_frame::Matrix6d & D, const Vector6d & twist_law, const Vector6d & u_task,
-  const Vector6d & inertia_task) {
+  const Vector6d & k, const task_frame::Matrix6d & D, const Vector6d & twist_law, const Vector6d & inertia_task) {
+  using Block = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, 0, 6, 6>;
+  using Part = Eigen::Matrix<double, Eigen::Dynamic, 1, 0, 6, 1>;
   const Vector6d v = task_frame::to_task(R, twist_law);
-  const Vector6d drive = task_frame::to_task(R, wrench_law) - k.cwiseProduct(error_task) + D * v;
-  const Vector6d unbounded = D * u_task + inertia_task;
-  Vector6d u;
+  const Vector6d g = task_frame::to_task(R, wrench_law) - k.cwiseProduct(error_task) - inertia_task;
+  int axes[6];
+  int n = 0;
   for (int i = 0; i < 6; ++i) {
-    const double share = unbounded[i] != 0.0 ? std::clamp(drive[i] / unbounded[i], 0.0, 1.0) : 1.0;
-    u[i] = share * u_task[i];
+    if (D(i, i) > 0.0) {
+      axes[n++] = i;
+    }
   }
-  const Vector6d force = D * (u - v);
+  Block D_n(n, n);
+  Part g_n(n);
+  for (int a = 0; a < n; ++a) {
+    g_n[a] = g[axes[a]];
+    for (int b = 0; b < n; ++b) {
+      D_n(a, b) = D(axes[a], axes[b]);
+    }
+  }
+  Vector6d force = Vector6d::Zero(), u = v;
+  const Eigen::LLT<Block> llt(D_n);
+  if (n > 0 && llt.info() == Eigen::Success) {
+    const Part slip = llt.solve(g_n);
+    for (int a = 0; a < n; ++a) {
+      force[axes[a]] = g_n[a];
+      u[axes[a]] += slip[a];
+    }
+  }
   Damper out;
   out.force = task_frame::from_task(R_base_law, task_frame::from_task(R, force));
   out.far_end = task_frame::from_task(R_base_law, task_frame::from_task(R, u));
@@ -235,7 +282,8 @@ private:
 class EnergyTank {
 public:
   /** @brief Empty of history, at `initial`. The first request is taken as the gains in force, without payment. */
-  void reset(double initial, double ceiling) {
+  void reset(double initial, double ceiling, Pricing pricing = Pricing::kClippedSpring) {
+    pricing_ = pricing;
     ceiling_ = std::max(ceiling, 0.0);
     level_ = std::clamp(initial, 0.0, ceiling_);
     in_force_.reset();
@@ -254,7 +302,7 @@ public:
   Admission request(const Gains & requested, const Vector6d & error_base) {
     Admission out;
     if (in_force_) {
-      out = admit(*in_force_, requested, error_base, level_);
+      out = admit(*in_force_, requested, error_base, level_, pricing_);
     } else {
       out.gains = requested;
     }
@@ -265,7 +313,8 @@ public:
   }
 
   double level() const { return level_; }
-  /** @brief J, what gain changes have added since reset. */
+  Pricing pricing() const { return pricing_; }
+  /** @brief J, what gain changes have been charged since reset. */
   double added() const { return added_; }
   /** @brief J, the heat credited since reset, what the ceiling turned away included. */
   double credited() const { return credited_; }
@@ -273,6 +322,7 @@ public:
 private:
   double level_ = 0.0, ceiling_ = 0.0;
   double added_ = 0.0, credited_ = 0.0;
+  Pricing pricing_ = Pricing::kClippedSpring;
   std::optional<Gains> in_force_;
 };
 

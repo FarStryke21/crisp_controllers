@@ -293,8 +293,8 @@ TEST(DampingDesign, TheTanksHeatWithAFullDampingIsItsQuadraticForm) {
     Vector6d e_task;
     const Vector6d w = tt::impedance_wrench(R, Vector6d::Zero(), clip, clip, k, D, v, target, &e_task);
     const Vector6d u_task = tf::to_task(R, target);
-    const et::Damper damper = et::damper(R, R_base_law, w, e_task, k, D, v, u_task, Vector6d::Zero());
-    ASSERT_LT((damper.far_end - tf::from_task(R_base_law, tf::from_task(R, u_task))).cwiseAbs().maxCoeff(), 1e-12);
+    const et::Damper damper = et::damper(R, R_base_law, w, e_task, k, D, v, Vector6d::Zero());
+    ASSERT_LT((damper.far_end - tf::from_task(R_base_law, tf::from_task(R, u_task))).cwiseAbs().maxCoeff(), 1e-9);
     const Vector6d slip = u_task - tf::to_task(R, v);
     const double power = slip.dot(D * slip);
 

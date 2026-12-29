@@ -304,6 +304,66 @@ TEST(EnergyTank, NothingPassesOnAValueThatIsNotFinite) {
   EXPECT_EQ(t.level(), 0.2);
 }
 
+// The full-stretch pricing: a rise of 600 N/m along x under a 10 cm lead, beyond the 3 cm clip, costs dk (0.1)^2 / 2 = 3 J,
+// not the 1.53 J the clipped spring gains; with a 0.1 J budget the rise passes the share that 0.1 J pays at that price.
+TEST(EnergyTank, AFullStretchPricesARiseAtTheWholeLead) {
+  et::Gains soft = gains(300.0, 0.03), stiff = soft;
+  stiff.k[0] = 900.0;
+  const Vector6d e = x_error(0.1);
+  const double full = 0.5 * 600.0 * 0.1 * 0.1;
+  const double clipped = 600.0 * 0.03 * (0.1 - 0.015);
+  EXPECT_NEAR(et::spring_energy(stiff, e) - et::spring_energy(soft, e), clipped, 1e-12);
+
+  const et::Admission old_price = et::admit(soft, stiff, e, 10.0);
+  EXPECT_NEAR(old_price.paid, clipped, 1e-12);
+  const et::Admission whole = et::admit(soft, stiff, e, 10.0, et::Pricing::kFullStretch);
+  expect_same(whole.gains, stiff);
+  EXPECT_NEAR(whole.paid, full, 1e-12);
+
+  const et::Admission part = et::admit(soft, stiff, e, 0.1, et::Pricing::kFullStretch);
+  EXPECT_TRUE(part.held());
+  EXPECT_NEAR(part.paid, 0.1, 1e-6);
+  EXPECT_NEAR(part.gains.k[0], 300.0 + 0.1 / (0.5 * 0.1 * 0.1), 1e-5);
+
+  et::EnergyTank t;
+  t.reset(10.0, 10.0, et::Pricing::kFullStretch);
+  t.request(soft, e);
+  t.request(stiff, e);
+  EXPECT_NEAR(t.added(), full, 1e-12);
+  EXPECT_NEAR(t.level(), 10.0 - full, 1e-12);
+}
+
+// Within the clip both prices are the clipped spring's; a clip that rises at a fixed stiffness, which e^T K e / 2 does not
+// see, still costs what it adds; a fall costs nothing.
+TEST(EnergyTank, AFullStretchStillChargesAClipRise) {
+  const et::Gains soft = gains(300.0, 0.03), stiff = gains(900.0, 0.03), wide = gains(300.0, 0.06);
+  const Vector6d inside = x_error(0.02), beyond = x_error(0.1);
+  EXPECT_NEAR(
+    et::admit(soft, stiff, inside, 10.0, et::Pricing::kFullStretch).paid, et::admit(soft, stiff, inside, 10.0).paid, 1e-12);
+  const double clip_rise = et::spring_energy(wide, beyond) - et::spring_energy(soft, beyond);
+  EXPECT_GT(clip_rise, 0.0);
+  EXPECT_NEAR(et::admit(soft, wide, beyond, 10.0, et::Pricing::kFullStretch).paid, clip_rise, 1e-12);
+  EXPECT_EQ(et::admit(stiff, soft, beyond, 0.0, et::Pricing::kFullStretch).paid, 0.0);
+  EXPECT_FALSE(et::admit(stiff, soft, beyond, 0.0, et::Pricing::kFullStretch).held());
+}
+
+// Random requests at random errors: the full-stretch price is never below the energy added, and never above the budget.
+TEST(EnergyTank, AFullStretchPriceCoversTheEnergyAdded) {
+  std::mt19937 gen(9);
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  for (int n = 0; n < 2000; ++n) {
+    const et::Gains old = any_gains(gen), asked = any_gains(gen);
+    const Vector6d e = any_error(gen);
+    const double budget = 0.2 * u(gen);
+    const et::Admission a = et::admit(old, asked, e, budget, et::Pricing::kFullStretch);
+    const double dv = et::spring_energy(a.gains, e) - et::spring_energy(old, e);
+    const double dw = et::stretch_energy(a.gains, e) - et::stretch_energy(old, e);
+    ASSERT_LE(a.paid, budget + 1e-12);
+    ASSERT_GE(a.paid + 1e-12, dv);
+    ASSERT_NEAR(a.paid, std::max({dv, dw, 0.0}), 1e-12);
+  }
+}
+
 namespace {
 
 // A 6-axis mass (diagonal in the base) under the law with its target twist and inertia term, wrench held over each cycle.
@@ -323,8 +383,7 @@ struct Arm {
       R, target - x, g.clip, clip0, g.k, d, m, v, target_twist, target_acceleration, &e_task);
     const Vector6d share = tt::clip_share(g.clip, clip0);
     const et::Damper damper = et::damper(
-      R, I, w, e_task, g.k, d, v, share.cwiseProduct(tf::to_task(R, target_twist)),
-      m.cwiseProduct(share).cwiseProduct(tf::to_task(R, target_acceleration)));
+      R, I, w, e_task, g.k, d, v, m.cwiseProduct(share).cwiseProduct(tf::to_task(R, target_acceleration)));
     const Vector6d a = (w + outside).cwiseQuotient(mass);
     heat += damper.force.dot(damper.far_end * kDt - (v * kDt + 0.5 * a * kDt * kDt));
     x += v * kDt + 0.5 * a * kDt * kDt;
@@ -350,7 +409,7 @@ TEST(EnergyTank, TheDamperIsTheLawsOwn) {
     Vector6d e_task;
     const Vector6d w = tt::impedance_wrench(R, e, g.clip, clip0, g.k, d, v, u_law, &e_task);
     const Vector6d u_task = tt::clip_share(g.clip, clip0).cwiseProduct(tf::to_task(R, u_law));
-    const et::Damper D = et::damper(R, R_base_law, w, e_task, g.k, d, v, u_task, Vector6d::Zero());
+    const et::Damper D = et::damper(R, R_base_law, w, e_task, g.k, d, v, Vector6d::Zero());
     // Spring and damper make up the whole wrench.
     const Vector6d spring = tf::from_task(R_base_law, tf::from_task(R, g.k.cwiseProduct(e_task)));
     ASSERT_LT((spring + D.force - tf::from_task(R_base_law, w)).cwiseAbs().maxCoeff(), 1e-9);
@@ -366,16 +425,81 @@ TEST(EnergyTank, TheDamperIsTheLawsOwn) {
     }
 
     const Vector6d plain = tf::impedance_wrench(R, e, true, g.clip, g.k, d, v, &e_task);
-    const et::Damper P = et::damper(R, I, plain, e_task, g.k, d, v, Vector6d::Zero(), Vector6d::Zero());
+    const et::Damper P = et::damper(R, I, plain, e_task, g.k, d, v, Vector6d::Zero());
     ASSERT_LT((P.force + d * v).cwiseAbs().maxCoeff(), 1e-9);
-    ASSERT_EQ(P.far_end.cwiseAbs().maxCoeff(), 0.0);
+    ASSERT_LT(P.far_end.cwiseAbs().maxCoeff(), 1e-12);
 
     const Vector6d along = tt::impedance_wrench(
       R, Vector6d::Zero(), Vector6d::Constant(0.03), clip0, g.k, d, v, v, &e_task);
-    const et::Damper M = et::damper(R, I, along, e_task, g.k, d, v, tf::to_task(R, v), Vector6d::Zero());
+    const et::Damper M = et::damper(R, I, along, e_task, g.k, d, v, Vector6d::Zero());
     ASSERT_LT(M.force.cwiseAbs().maxCoeff(), 1e-9);
   }
   EXPECT_GT(bounded, 1000);
+}
+
+// With a full damping matrix the heat is g^T D^-1 g dt of the force g the law applies besides the spring: (u - v)^T D (u - v)
+// dt where the bound does not cut, g^T D^-1 g dt where it does, and continuous throughout. With the error beyond the clip
+// along x and the arm moving so that (D v)_x < 0, the bound cuts x as soon as (D u)_x = 120 u_x + 80 u_y > 0. A per-axis
+// share (the force left over (D u)_x) then flips from 1 to 0 where the coupled terms cancel, at u_x = -0.1 for u_y = 0.15,
+// and its heat jumps by 5 mJ in one step of the sweep below; g^T D^-1 g changes in proportion to the step.
+TEST(EnergyTank, TheHeatOfAFullDamperIsContinuousInTheForce) {
+  tf::Matrix6d D = 120.0 * tf::Matrix6d::Identity();
+  D(0, 1) = D(1, 0) = 80.0;
+  D(0, 4) = D(4, 0) = -30.0;
+  D(1, 3) = D(3, 1) = 20.0;
+  ASSERT_GT(Eigen::SelfAdjointEigenSolver<tf::Matrix6d>(D).eigenvalues().minCoeff(), 0.0);
+  const Eigen::Matrix3d I = Eigen::Matrix3d::Identity();
+  const Vector6d k = Vector6d::Constant(600.0), clip = Vector6d::Constant(0.03);
+  Vector6d v = Vector6d::Zero(), e = Vector6d::Zero();
+  v[1] = -0.05;
+
+  struct Result {
+    double heat;
+    Vector6d g;
+  };
+  const auto cycle = [&](const Vector6d & u) {
+    Vector6d e_task;
+    const Vector6d w = tt::impedance_wrench(I, e, clip, clip, k, D, v, u, &e_task);
+    const et::Damper d = et::damper(I, I, w, e_task, k, D, v, Vector6d::Zero());
+    const Vector6d g = w - k.cwiseProduct(e_task);
+    EXPECT_LT((d.force - g).cwiseAbs().maxCoeff(), 1e-12);
+    EXPECT_LT((D * (d.far_end - v) - g).cwiseAbs().maxCoeff(), 1e-9);
+    et::DampingWork work;
+    work.step(v, d, kDt);
+    return Result{work.step(v, d, kDt), g};
+  };
+
+  e[0] = 0.02;   // within the clip
+  Vector6d u = Vector6d::Zero();
+  u[2] = 0.03;
+  u[5] = -0.1;
+  const Result free = cycle(u);
+  EXPECT_LT((free.g - D * (u - v)).cwiseAbs().maxCoeff(), 1e-12);   // no cut
+  EXPECT_NEAR(free.heat, kDt * (u - v).dot(D * (u - v)), 1e-12);
+
+  e[0] = 0.05;   // beyond the clip: the spring holds k c = 18 N along x, and the bound cuts any further push
+  u[0] = 0.5;
+  const Result cut = cycle(u);
+  EXPECT_GT((cut.g - D * (u - v)).cwiseAbs().maxCoeff(), 1.0);
+  EXPECT_NEAR(cut.heat, kDt * cut.g.dot(D.llt().solve(cut.g)), 1e-12);
+
+  const int steps = 2000;
+  double last = 0.0, largest_step = 0.0, smallest = 1e9, largest = 0.0;
+  for (int i = 0; i <= steps; ++i) {
+    Vector6d sweep = Vector6d::Zero();
+    sweep[1] = 0.15;
+    sweep[0] = -0.1 + 0.02 * (i - steps / 2) / (steps / 2.0);
+    const double h = cycle(sweep).heat;
+    ASSERT_GE(h, 0.0);
+    if (i > 0) {
+      largest_step = std::max(largest_step, std::abs(h - last));
+    }
+    smallest = std::min(smallest, h);
+    largest = std::max(largest, h);
+    last = h;
+  }
+  EXPECT_GT(largest - smallest, 0.0);
+  EXPECT_LT(largest_step, 10.0 * (largest - smallest) / steps);
 }
 
 // The heat credited against the exact work of the held damping force, over random targets, pushes and gains: every

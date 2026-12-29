@@ -928,7 +928,9 @@ CartesianController::on_activate(const rclcpp_lifecycle::State & /*previous_stat
   target_acceleration_time_.reset();
   desired_acceleration_.setZero();
   const auto & tank = params_.energy_tank;
-  energy_tank_.reset(tank.start_full ? tank.ceiling_j : 0.0, tank.ceiling_j);
+  energy_tank_.reset(
+    tank.start_full ? tank.ceiling_j : 0.0, tank.ceiling_j,
+    tank.price_full_stretch ? energy_tank::Pricing::kFullStretch : energy_tank::Pricing::kClippedSpring);
   damping_work_.reset();
   energy_tank_publish_time_.reset();
   std::fill(energy_tank_msg_.data.begin(), energy_tank_msg_.data.end(), 0.0);
@@ -1246,6 +1248,11 @@ void CartesianController::update_damping_from_ratio_() {
     if (std::isfinite(step) && step > p.max_damping_step) {
       damping_guard_scale_ = p.max_damping_step / step;
       d.matrix *= damping_guard_scale_;
+      RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+        "Sampled-damping guard: dt lambda_max(Lambda^-1 D) %.3g above variable_damping_ratio.max_damping_step %.3g; "
+        "damping scaled by %.3f (inertia diagonal [%.3g %.3g %.3g %.3g %.3g %.3g]%s)",
+        step, p.max_damping_step, damping_guard_scale_, effective_mass_[0], effective_mass_[1], effective_mass_[2],
+        effective_mass_[3], effective_mass_[4], effective_mass_[5], inertia_bounded_ ? ", at its limits" : "");
     }
   }
 
@@ -1307,24 +1314,20 @@ void CartesianController::fill_energy_tank_() {
   const task_frame::Matrix6d D = damping;
   const task_frame::Vector6d twist = J * dq;
 
-  // What the law pushed with besides the spring and the damping of the arm's own velocity, before its force bound.
-  task_frame::Vector6d target = task_frame::Vector6d::Zero(), inertia = task_frame::Vector6d::Zero();
-  if (params_.use_target_twist) {
+  // The inertia term as the law computed it, before its force bound: the rest besides the spring is the damper's.
+  task_frame::Vector6d inertia = task_frame::Vector6d::Zero();
+  if (params_.use_target_twist && params_.acceleration_feedforward > 0.0) {
     const auto & clip = params_.task.error_clip;
     task_frame::Vector6d configured_clip;
     configured_clip << clip.x, clip.y, clip.z, clip.rx, clip.ry, clip.rz;
     const task_frame::Vector6d share = target_twist::clip_share(max_delta_, configured_clip);
-    const auto along_axes = [&](const task_frame::Vector6d & v_base) -> task_frame::Vector6d {
-      return share.cwiseProduct(task_frame::to_task(
-        task_frame_R_, target_twist::in_law_frame(v_base, params_.use_local_jacobian, R_base_tool)));
-    };
-    target = params_.twist_feedforward * along_axes(desired_twist_);
-    inertia = params_.acceleration_feedforward * effective_mass_.cwiseProduct(along_axes(desired_acceleration_));
+    inertia = params_.acceleration_feedforward * effective_mass_.cwiseProduct(share.cwiseProduct(task_frame::to_task(
+      task_frame_R_, target_twist::in_law_frame(desired_acceleration_, params_.use_local_jacobian, R_base_tool))));
   }
 
   energy_tank::Damper damper;
   if (task_frame_rotated_ || params_.use_target_twist) {
-    damper = energy_tank::damper(task_frame_R_, R_base_law, task_wrench_, task_error_, k, D, twist, target, inertia);
+    damper = energy_tank::damper(task_frame_R_, R_base_law, task_wrench_, task_error_, k, D, twist, inertia);
   } else {
     damper.force = -task_frame::from_task(R_base_law, D * twist);
   }

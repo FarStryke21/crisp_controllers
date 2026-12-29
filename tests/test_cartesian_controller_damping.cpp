@@ -49,6 +49,24 @@ modes::Vector12d mode_ratios(const crisp_controllers::CartesianController & c) {
 
 }  // namespace
 
+// When the sampled-damping guard scales the damping it says so, with its scale, in the same throttled way as the inertia bound.
+// First in this file: a throttled message said by an earlier test within its period would not be said again.
+TEST(CartesianControllerDamping, TheGuardSaysWhenItScalesTheDamping) {
+  Bench b({{"task.damping_ratio", 1.0}, {"variable_damping_ratio.max_damping_step", 0.01}});
+  ASSERT_TRUE(b.configured);
+  logged().clear();
+  const auto previous = rcutils_logging_get_output_handler();
+  rcutils_logging_set_output_handler(capture);
+  b.update();
+  rcutils_logging_set_output_handler(previous);
+  const auto & c = *b.controller;
+  ASSERT_LT(c.damping_guard_scale_, 1.0);
+  EXPECT_TRUE(said("Sampled-damping guard"));
+  char scale[32];
+  std::snprintf(scale, sizeof(scale), "damping scaled by %.3f", c.damping_guard_scale_);
+  EXPECT_TRUE(said(scale));
+}
+
 TEST(CartesianControllerDamping, ConfiguredRatioIsInForceFromTheFirstCycle) {
   const std::vector<rclcpp::Parameter> p = {{"task.damping_ratio", 1.13}};
   Bench b(p);
@@ -165,6 +183,51 @@ TEST(CartesianControllerDamping, TheInertiaBoundActsNearASingularPostureAndSaysS
   const auto ratio = mode_ratios(c);
   EXPECT_NEAR(ratio.minCoeff(), 1.0, 1e-6);
   EXPECT_NEAR(ratio.maxCoeff(), 1.0, 1e-6);
+}
+
+// A slide under the modal design: the hand moves in the plane of the tool's x and y at 0.1 m/s along x, with its target, and
+// the law pushes along the tool's z (the surface normal) through the off-diagonal terms of D alone,
+//     f_n = sum_t D_nt (phi xd_d - xd)_t = (phi - 1) 0.1 D_zx,
+// phi the twist_feedforward: none at phi = 1, the full velocity error; 30 % of the velocity term at phi = 0.7. Under the
+// per-axis design D is diagonal and there is none. The stiffness is a slide's: firm along the stroke and into the surface,
+// soft across. The numbers are printed for the bench's arm (not the FR3).
+TEST(CartesianControllerDamping, ASlideUnderModalDampingPushesAlongTheNormalByTheCouplings) {
+  for (const char * design : {"modal", "per_axis"}) {
+    for (const double phi : {1.0, 0.7}) {
+      Bench b({{"task.damping_ratio", 1.0}, {"task.damping_design", design}, {"use_target_twist", true},
+               {"twist_feedforward", phi}, {"filter.target_pose", 0.0}});
+      ASSERT_TRUE(b.configured);
+      b.set_stiffness({900, 100, 900, 30, 30, 30});
+      b.update();
+      const auto & c = *b.controller;
+      Eigen::Matrix<double, 6, 1> vd = Eigen::Matrix<double, 6, 1>::Zero();
+      vd[0] = 0.1;
+      const Eigen::MatrixXd J = c.J;
+      const Eigen::MatrixXd JJt = J * J.transpose();
+      b.dq = J.transpose() * JJt.ldlt().solve(vd);
+      const Eigen::Matrix3d R = b.orientation().toRotationMatrix();
+      b.set_pose(b.position(), b.orientation());
+      b.set_twist(R * vd.head<3>(), Eigen::Vector3d::Zero());
+      b.update();
+
+      const Eigen::Matrix<double, 6, 1> v = c.J * b.dq;
+      ASSERT_LT((v - vd).cwiseAbs().maxCoeff(), 1e-9);
+      ASSERT_FALSE(c.task_frame_rotated_);
+      const Matrix6d D = c.damping;
+      const Eigen::Matrix<double, 6, 1> want = D * (phi * vd - v);
+      const double normal = c.task_wrench_[2];
+      EXPECT_NEAR(normal, want[2], 1e-9) << design << " phi " << phi;
+      EXPECT_NEAR(normal, (phi - 1.0) * 0.1 * D(2, 0), 1e-9) << design << " phi " << phi;
+      if (std::string(design) == "per_axis") {
+        EXPECT_NEAR(normal, 0.0, 1e-9);
+      } else if (phi < 1.0) {
+        EXPECT_GT(std::abs(normal), 0.0);
+      }
+      std::printf(
+        "[ slide    ] bench arm, %s, twist_feedforward %.1f: D_zx %.3f N s/m, normal force %.4f N, along the stroke %.3f N\n",
+        design, phi, D(2, 0), normal, c.task_wrench_[0]);
+    }
+  }
 }
 
 int main(int argc, char ** argv) {

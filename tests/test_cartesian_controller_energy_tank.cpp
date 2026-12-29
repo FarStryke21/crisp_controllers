@@ -207,6 +207,33 @@ TEST(CartesianControllerEnergyTank, TheStoreStartsFullOrEmpty) {
   EXPECT_TRUE(empty.controller->admission_.held());
 }
 
+// The full-stretch pricing (energy_tank.price_full_stretch, D299): a stiffness rise of 450 N/m along x under a 10 cm lead
+// is charged dk (0.1)^2 / 2 = 2.25 J, not the 450 x 0.03 x (0.1 - 0.015) = 1.1475 J the 3 cm clipped spring gains.
+TEST(CartesianControllerEnergyTank, ARiseUnderALeadIsPricedAtTheWholeStretch) {
+  for (const bool full : {true, false}) {
+    Bench b(with(true, {{"energy_tank.price_full_stretch", full}, {"energy_tank.ceiling_j", 100.0},
+                        {"filter.target_pose", 0.0}}));
+    ASSERT_TRUE(b.configured);
+    const auto & tank = b.controller->energy_tank_;
+    EXPECT_EQ(tank.pricing(), full ? et::Pricing::kFullStretch : et::Pricing::kClippedSpring);
+    b.update();
+    b.set_stiffness({150, 150, 150, 8, 8, 8});
+    b.update();
+    b.set_pose(b.position() + 0.1 * (b.orientation() * Eigen::Vector3d::UnitX()), b.orientation());
+    for (int n = 0; n < 5; ++n) {
+      b.update();
+    }
+    const double before = tank.added(), level = tank.level();
+    b.set_stiffness({600, 150, 150, 8, 8, 8});
+    b.update();
+    const double price = full ? 0.5 * 450.0 * 0.1 * 0.1 : 450.0 * 0.03 * (0.1 - 0.015);
+    EXPECT_FALSE(b.controller->admission_.held());
+    EXPECT_EQ(b.controller->stiffness(0, 0), 600.0);
+    EXPECT_NEAR(tank.added() - before, price, 1e-9);
+    EXPECT_NEAR(level - tank.level(), price, 1e-9);
+  }
+}
+
 TEST(CartesianControllerEnergyTank, RefusesSettingsItCannotKeep) {
   EXPECT_FALSE(Bench(with(true, {{"limit_error", false}, {"use_target_twist", false}})).configured);
   EXPECT_FALSE(Bench(with(true, {{"use_operational_space", true}})).configured);

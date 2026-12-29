@@ -28,14 +28,14 @@ cartesian_controller:
     damping_ratio:
       type: double
       default_value: -1.0
-      description: "Damping ratio of all six axes (task.damping_design per_axis) or of every mode (modal), in force from the first cycle: per axis the damping of axis i is 2 ratio sqrt(k_i m_i), recomputed every cycle from the stiffness in use and the effective mass or inertia along that axis (see variable_damping_ratio); d_pos_* and d_rot_* are then not read, and under per_axis a message on variable_damping_ratio.topic replaces the ratio. Negative (per_axis only): d_pos_* and d_rot_* until the first such message."
+      description: "Damping ratio of all six axes (task.damping_design per_axis) or of every mode (modal), in force from the first cycle: per axis the damping of axis i is 2 ratio sqrt(k_i m_i), recomputed every cycle from the stiffness in use and the effective mass or inertia along that axis (see variable_damping_ratio), and since the operational-space inertia couples the axes the coupled modes are then not all at that ratio (on the FR3 at home a per-axis ratio of 1.0 leaves the lowest mode at about 0.71); d_pos_* and d_rot_* are then not read, and under per_axis a message on variable_damping_ratio.topic replaces the ratio. Negative (per_axis only): d_pos_* and d_rot_* until the first such message."
       validation:
         bounds<>: [-1.0, 10.0]
     damping_design:
       type: string
       default_value: "per_axis"
       read_only: true
-      description: "How the damping follows the ratio (with task.damping_ratio > 0 or a ratio message; see include/crisp_controllers/utils/damping_design.hpp). per_axis: d_i = 2 ratio_i sqrt(k_i m_i) on the diagonal of the operational-space inertia, one ratio per axis. modal: the full 6 x 6 D = 2 ratio Lambda^1/2 (Lambda^-1/2 K Lambda^-1/2)^1/2 Lambda^1/2 (double diagonalisation), which gives every mode of the linearised Lambda xdd + D xd + K x = 0 the damping ratio task.damping_ratio, which must then be positive; no ratio topic is read (a ratio belongs to a mode, not an axis). Lambda is the operational-space inertia at the current configuration along the stiffness's axes, within the mass and inertia limits of variable_damping_ratio (each diagonal entry clamped, the couplings kept). Read only: set at configure."
+      description: "How the damping follows the ratio (with task.damping_ratio > 0 or a ratio message; see include/crisp_controllers/utils/damping_design.hpp). per_axis: d_i = 2 ratio_i sqrt(k_i m_i) on the diagonal of the operational-space inertia, one ratio per axis; the couplings of that inertia leave the coupled modes below it (on the FR3 at home a ratio of 1.0 on every axis puts the lowest mode at about 0.71). modal: the full 6 x 6 D = 2 ratio Lambda^1/2 (Lambda^-1/2 K Lambda^-1/2)^1/2 Lambda^1/2 (double diagonalisation), which gives every mode of the linearised Lambda xdd + D xd + K x = 0 the damping ratio task.damping_ratio, which must then be positive; no ratio topic is read (a ratio belongs to a mode, not an axis). Lambda is the operational-space inertia at the current configuration along the stiffness's axes, within the mass and inertia limits of variable_damping_ratio (each diagonal entry clamped, the couplings kept). Read only: set at configure."
       validation:
         one_of<>: [["per_axis", "modal"]]
     k_pos_x:
@@ -515,6 +515,11 @@ cartesian_controller:
       default_value: true
       read_only: true
       description: "true: the store is full (ceiling_j) at each activation, so one change worth the ceiling passes at once. false: it starts empty, and every change that adds energy waits for the damping's heat."
+    price_full_stretch:
+      type: bool
+      default_value: false
+      read_only: true
+      description: "How a change is priced. false: at the energy it adds to the clipped spring, dV. true: at the larger of dV and the change of e^T K e / 2 at the whole, unclipped error between the target and the hand, so that a stiffness rise dk at an error e costs dk e^2 / 2 (more than it adds beyond the clip) and a clip rise still costs what it adds; when the target runs far ahead, rises are refused more. See include/crisp_controllers/utils/energy_tank.hpp."
     topic:
       type: string
       default_value: "gains_in_force"
