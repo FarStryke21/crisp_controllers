@@ -485,6 +485,10 @@ cartesian_controller:
       description: "Largest rate [rad/s] at which the frame in use turns toward the command (a safety net: a commanded jump does not step the force). Under a standing error e a frame turning at omega changes the spring force at most at (k_max - k_min) omega |e| per second; 1 rad/s with the copilot's span 150 to 600 N/m equals the arbiter's stiffening limit of 450 N/m/s on the same error."
       validation:
         gt<>: [0.0]
+    rate_limited:
+      type: bool
+      default_value: true
+      description: "true: the frame in use turns toward the command at no more than max_rate. false: it takes the command at once, for a source that smooths its own frame changes (the Lead, Yield copilot and its arbiter, through a lag), with the energy tank under it; max_rate is then not read."
 
   energy_tank:
     enabled:

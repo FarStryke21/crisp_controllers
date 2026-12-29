@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 
 #include <Eigen/src/Core/Matrix.h>  // NOLINT(build/include_order)
 #include <fmt/format.h>
@@ -136,9 +137,9 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
   }
 
   // Task frame (use_task_frame; utils/task_frame.hpp for the conventions and a worked example). The frame in use
-  // follows the last valid command at no more than task_frame.max_rate; a base-referenced frame is re-expressed in
-  // the law's frame from the current end effector orientation every cycle, so it stays put in the base while the
-  // hand turns. While R_LT is exactly the identity (no command yet, or "tool" and identity) the plain law below runs.
+  // follows the last valid command at no more than task_frame.max_rate, or at once with task_frame.rate_limited false;
+  // a base-referenced frame is re-expressed in the law's frame from the current end effector orientation every cycle,
+  // so it stays put in the base while the hand turns. While R_LT is exactly the identity (no command yet, or "tool" and identity) the plain law below runs.
   task_frame_rotated_ = false;
   if (params_.use_task_frame || params_.energy_tank.enabled) {
     if (params_.use_task_frame) {
@@ -154,7 +155,9 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     const unsigned int tf_rate = get_update_rate();
     const double tf_dt = tf_rate > 0 ? 1.0 / static_cast<double>(tf_rate) : 0.0;
     const Eigen::Matrix3d R_base_tool = end_effector_pose.rotation();
-    task_frame_state_.step(params_.task_frame.max_rate * tf_dt, Eigen::Quaterniond(R_base_tool));
+    const double max_angle = params_.task_frame.rate_limited ? params_.task_frame.max_rate * tf_dt
+                                                             : std::numeric_limits<double>::infinity();
+    task_frame_state_.step(max_angle, Eigen::Quaterniond(R_base_tool));
     set_task_axes_();
   }
 
@@ -631,9 +634,11 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
     };
     task_frame_sub_ = get_node()->create_subscription<geometry_msgs::msg::QuaternionStamped>(
       task_frame_topic, rclcpp::QoS(1), target_task_frame_callback);
+    const std::string pace = params_.task_frame.rate_limited
+      ? fmt::format("frame rate limit {:.3f} rad/s", params_.task_frame.max_rate) : std::string("no frame rate limit");
     RCLCPP_INFO(get_node()->get_logger(),
-      "Task frame ON: topic %s (frame_id base or tool), frame rate limit %.3f rad/s; identity in the tool until "
-      "the first valid message (the plain law)", task_frame_topic.c_str(), params_.task_frame.max_rate);
+      "Task frame ON: topic %s (frame_id base or tool), %s; identity in the tool until the first valid message (the "
+      "plain law)", task_frame_topic.c_str(), pace.c_str());
   } else {
     task_frame_sub_.reset();
     RCLCPP_INFO(get_node()->get_logger(), "Task frame OFF (use_task_frame false): the plain law");
@@ -1087,10 +1092,11 @@ void CartesianController::parse_target_task_frame_() {
     return;
   }
   if (!task_frame_received_) {
+    const std::string pace = params_.task_frame.rate_limited
+      ? fmt::format("at {:.3f} rad/s", params_.task_frame.max_rate) : std::string("at once");
     RCLCPP_INFO(get_node()->get_logger(),
-      "First task frame received (%s, q xyzw [%.4f %.4f %.4f %.4f]); the frame in use follows it at %.3f rad/s.",
-      ref == task_frame::Reference::kBase ? "base" : "tool", q.x(), q.y(), q.z(), q.w(),
-      params_.task_frame.max_rate);
+      "First task frame received (%s, q xyzw [%.4f %.4f %.4f %.4f]); the frame in use follows it %s.",
+      ref == task_frame::Reference::kBase ? "base" : "tool", q.x(), q.y(), q.z(), q.w(), pace.c_str());
   }
   task_frame_received_ = true;
   task_frame_state_.command(ref, q);
