@@ -97,6 +97,9 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     parse_target_error_clip_();
     new_target_error_clip_ = false;
   }
+  if (params_.compliance_centre.enabled && new_target_compliance_centre_.exchange(false)) {
+    parse_target_compliance_centre_();
+  }
   if (params_.use_target_twist) {
     update_desired_twist_(time);
     if (params_.acceleration_feedforward > 0.0) {
@@ -185,17 +188,23 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     if (params_.energy_tank.enabled) {
       apply_energy_tank_();
     }
-    if (!task_frame_rotated_) {
-      error = error.cwiseMax(-max_delta_).cwiseMin(max_delta_);
-    }
-    // Task-frame law: the error is clipped along the task axes below (task_frame::impedance_wrench).
   }
+  centre_error_();
+  if ((params_.limit_error || params_.energy_tank.enabled) && !task_frame_rotated_) {
+    error = error.cwiseMax(-max_delta_).cwiseMin(max_delta_);
+  }
+  // Task-frame law: the error is clipped along the task axes below (task_frame::impedance_wrench).
 
   J.setZero();
   auto reference_frame = params_.use_local_jacobian
     ? pinocchio::ReferenceFrame::LOCAL
     : pinocchio::ReferenceFrame::LOCAL_WORLD_ALIGNED;
   pinocchio::computeFrameJacobian(model_, data_, q_pin, end_effector_frame_id, reference_frame, J);
+  if (centred_) {
+    // The law at the centre is the plain law on the centre point (utils/compliance_centre.hpp).
+    J_tool_ = J;
+    J = compliance_centre::jacobian_at_centre(centre_law_, J_tool_);
+  }
 
   J_pinv = pseudo_inverse(J, params_.nullspace.regularization);
   if (params_.nullspace.projector_type == "dynamic" || params_.use_operational_space) {
@@ -237,15 +246,12 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     const task_frame::Vector6d twist = J * dq;
     const task_frame::Matrix6d D = damping;
     if (velocity_error) {
-      const task_frame::Vector6d feedforward = params_.twist_feedforward *
-        target_twist::in_law_frame(desired_twist_, params_.use_local_jacobian, end_effector_pose.rotation());
+      const task_frame::Vector6d feedforward = params_.twist_feedforward * law_twist_(desired_twist_);
       const auto & clip = params_.task.error_clip;
       task_frame::Vector6d configured_clip;
       configured_clip << clip.x, clip.y, clip.z, clip.rx, clip.ry, clip.rz;
       if (inertia_term) {
-        const task_frame::Vector6d acceleration = params_.acceleration_feedforward *
-          target_twist::in_law_frame(
-            desired_acceleration_, params_.use_local_jacobian, end_effector_pose.rotation());
+        const task_frame::Vector6d acceleration = params_.acceleration_feedforward * law_twist_(desired_acceleration_);
         task_wrench_ = target_twist::impedance_wrench(
           task_frame_R_, error, max_delta_, configured_clip, stiffness.diagonal(), D, effective_mass_, twist,
           feedforward, acceleration, &task_error_);
@@ -306,7 +312,7 @@ CartesianController::update(const rclcpp::Time & time, const rclcpp::Duration & 
     ? pinocchio::computeGeneralizedGravity(model_, data_, q_pin)
     : Eigen::VectorXd::Zero(model_.nv);
 
-  tau_wrench << J.transpose() * target_wrench_;
+  tau_wrench << (centred_ ? J_tool_ : J).transpose() * target_wrench_;
 
   tau_d << tau_task + tau_nullspace + tau_friction + tau_coriolis + tau_gravity + tau_joint_limits +
       tau_wrench;
@@ -488,6 +494,11 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
   task_frame_state_.reset();
   task_frame_R_.setIdentity();
   task_frame_rotated_ = false;
+  new_target_compliance_centre_ = false;
+  centre_command_.setZero();
+  centre_.setZero();
+  centre_law_.setZero();
+  centred_ = false;
   task_error_.setZero();
   task_wrench_.setZero();
 
@@ -660,6 +671,26 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
     RCLCPP_INFO(get_node()->get_logger(), "Task frame OFF (use_task_frame false): the plain law");
   }
 
+  if (params_.compliance_centre.enabled) {
+    const auto centre_topic = params_.compliance_centre.topic;
+    auto centre_callback = [this, centre_topic](const std::shared_ptr<geometry_msgs::msg::PointStamped> msg) -> void {
+      if (!check_topic_publisher_count(centre_topic)) {
+        RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+          "Ignoring message on '%s' due to multiple publishers detected!", centre_topic.c_str());
+        return;
+      }
+      target_compliance_centre_buffer_.writeFromNonRT(msg);
+      new_target_compliance_centre_ = true;
+    };
+    compliance_centre_sub_ = get_node()->create_subscription<geometry_msgs::msg::PointStamped>(
+      centre_topic, rclcpp::QoS(1), centre_callback);
+    RCLCPP_INFO(get_node()->get_logger(),
+      "Centre of compliance ON: topic %s (frame_id tool, m); the tool point until the first valid message",
+      centre_topic.c_str());
+  } else {
+    compliance_centre_sub_.reset();
+  }
+
   new_target_twist_ = false;
   target_twist_.setZero();
   target_twist_time_.reset();
@@ -743,7 +774,8 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
     energy_tank_publisher_ =
       std::make_shared<realtime_tools::RealtimePublisher<std_msgs::msg::Float64MultiArray>>(
         get_node()->create_publisher<std_msgs::msg::Float64MultiArray>(tank_topic, rclcpp::QoS(1)));
-    energy_tank_msg_.data.assign(21 + 2 * task_frame::Matrix6d::SizeAtCompileTime, 0.0);
+    energy_tank_msg_.data.assign(
+      21 + 2 * task_frame::Matrix6d::SizeAtCompileTime + (params_.compliance_centre.enabled ? 3 : 0), 0.0);
     RCLCPP_INFO(get_node()->get_logger(),
       "Energy tank ON: ceiling %.4f J, %s at each activation; gains in force on %s at %.0f Hz",
       tank.ceiling_j, tank.start_full ? "full" : "empty", tank_topic.c_str(), tank.publish_rate);
@@ -1121,6 +1153,41 @@ void CartesianController::parse_target_task_frame_() {
   task_frame_state_.command(ref, q);
 }
 
+void CartesianController::parse_target_compliance_centre_() {
+  auto msg = *target_compliance_centre_buffer_.readFromRT();
+  if (!msg) {
+    return;
+  }
+  const Eigen::Vector3d r(msg->point.x, msg->point.y, msg->point.z);
+  if (msg->header.frame_id != "tool" || !r.allFinite()) {
+    RCLCPP_WARN_THROTTLE(get_node()->get_logger(), *get_node()->get_clock(), 1000,
+      "Centre of compliance refused: header.frame_id must be \"tool\" and the point finite; keeping the last valid one.");
+    return;
+  }
+  centre_command_ = r;
+}
+
+void CartesianController::centre_error_() {
+  centred_ = false;
+  if (!params_.compliance_centre.enabled) {
+    return;
+  }
+  if (!params_.energy_tank.enabled) {
+    centre_ = centre_command_;
+  }
+  centre_law_ = compliance_centre::in_law_frame(centre_, params_.use_local_jacobian, end_effector_pose.rotation());
+  centred_ = !(centre_.array() == 0.0).all();
+  if (centred_) {
+    error = compliance_centre::at_centre(centre_law_, error);
+  }
+}
+
+task_frame::Vector6d CartesianController::law_twist_(const task_frame::Vector6d & twist_base) const {
+  const task_frame::Vector6d law =
+    target_twist::in_law_frame(twist_base, params_.use_local_jacobian, end_effector_pose.rotation());
+  return centred_ ? compliance_centre::at_centre(centre_law_, law) : law;
+}
+
 void CartesianController::update_desired_twist_(const rclcpp::Time & time) {
   if (new_target_twist_.exchange(false)) {
     const auto msg = *target_twist_buffer_.readFromRT();
@@ -1288,6 +1355,7 @@ void CartesianController::apply_energy_tank_() {
   requested.q = task_frame::change_reference(frame.q, frame.ref, Reference::kBase, q_base_tool);
   requested.k = requested_stiffness_;
   requested.clip = max_delta_;
+  requested.centre = end_effector_pose.rotation() * centre_command_;
   task_frame::Vector6d error_base = error;
   if (params_.use_local_jacobian) {
     error_base = task_frame::from_task(end_effector_pose.rotation(), error_base);
@@ -1296,6 +1364,7 @@ void CartesianController::apply_energy_tank_() {
   admission_ = energy_tank_.request(requested, error_base);
   stiffness.diagonal() = admission_.gains.k;
   max_delta_ = admission_.gains.clip;
+  centre_ = end_effector_pose.rotation().transpose() * admission_.gains.centre;
   if (admission_.held()) {
     // The turn that passed becomes the frame in use, from which the next cycle turns on toward the command.
     frame.q = task_frame::change_reference(admission_.gains.q, Reference::kBase, frame.ref, q_base_tool);
@@ -1322,7 +1391,7 @@ void CartesianController::fill_energy_tank_() {
     configured_clip << clip.x, clip.y, clip.z, clip.rx, clip.ry, clip.rz;
     const task_frame::Vector6d share = target_twist::clip_share(max_delta_, configured_clip);
     inertia = params_.acceleration_feedforward * effective_mass_.cwiseProduct(share.cwiseProduct(task_frame::to_task(
-      task_frame_R_, target_twist::in_law_frame(desired_acceleration_, params_.use_local_jacobian, R_base_tool))));
+      task_frame_R_, law_twist_(desired_acceleration_))));
   }
 
   energy_tank::Damper damper;
@@ -1331,8 +1400,16 @@ void CartesianController::fill_energy_tank_() {
   } else {
     damper.force = -task_frame::from_task(R_base_law, D * twist);
   }
-  energy_tank_.fill(
-    damping_work_.step(task_frame::from_task(R_base_law, twist), damper, 1.0 / static_cast<double>(rate)));
+  task_frame::Vector6d twist_base = task_frame::from_task(R_base_law, twist);
+  if (centred_) {
+    // The damper and the twist at the tool point, so that a move of the centre between two cycles changes nothing of the
+    // heat: g^T (u - v) is the same at every point.
+    const Eigen::Vector3d r_base = R_base_tool * centre_;
+    damper.force = compliance_centre::wrench_at_tool(r_base, damper.force);
+    damper.far_end = compliance_centre::velocity_at_tool(r_base, damper.far_end);
+    twist_base = task_frame::from_task(R_base_law, J_tool_ * dq);
+  }
+  energy_tank_.fill(damping_work_.step(twist_base, damper, 1.0 / static_cast<double>(rate)));
 }
 
 void CartesianController::publish_energy_tank_(const rclcpp::Time & time) {
@@ -1359,6 +1436,12 @@ void CartesianController::publish_energy_tank_(const rclcpp::Time & time) {
   constexpr int kMatrix = task_frame::Matrix6d::SizeAtCompileTime;
   Eigen::Map<task_frame::Matrix6d>(data.data() + 21) = damping;
   Eigen::Map<task_frame::Matrix6d>(data.data() + 21 + kMatrix) = Lambda_;
+  if (params_.compliance_centre.enabled) {
+    // The centre in force in the tool, m: the point the stiffness, damping and inertia above are given at.
+    for (int i = 0; i < 3; ++i) {
+      data[21 + 2 * kMatrix + i] = centre_[i];
+    }
+  }
 #if REALTIME_TOOLS_NEW_API
   const bool sent = energy_tank_publisher_->try_publish(energy_tank_msg_);
 #else

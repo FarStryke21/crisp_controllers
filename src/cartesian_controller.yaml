@@ -497,6 +497,18 @@ cartesian_controller:
       default_value: true
       description: "true: the frame in use turns toward the command at no more than max_rate. false: it takes the command at once, for a source that smooths its own frame changes (the Lead, Yield copilot and its arbiter, through a lag), with the energy tank under it; max_rate is then not read."
 
+  compliance_centre:
+    enabled:
+      type: bool
+      default_value: false
+      read_only: true
+      description: "Centre of compliance (default false: no subscription, the law at the tool point, unchanged). With true, the stiffness, damping and clip are given at a point fixed in the tool, commanded on compliance_centre.topic (geometry_msgs/PointStamped; header.frame_id 'tool'; m from the tool point): the law runs on that point, its error A e and its Jacobian A J, A = [[I, -[r]x], [0, I]], so that the stiffness at the tool point is K_tool = A^T K_c A (Lead, Yield method, eq. rcc). The damping design and its inertia, the clip, the target twist's bound and the energy tank all act at the centre; the tank charges a move of the centre like a turn of the frame, and with it on the gains in force carry the centre in force (three values after the inertia). Until a first valid message, and whenever the centre in force is exactly zero, the law at the tool point runs. A refused message (other frame_id, a value not finite) leaves the last valid centre. See include/crisp_controllers/utils/compliance_centre.hpp. Read only: set at configure."
+    topic:
+      type: string
+      default_value: "target_compliance_centre"
+      read_only: true
+      description: "Topic of the centre of compliance (compliance_centre.enabled). Only one publisher is accepted, as for the other command topics."
+
   energy_tank:
     enabled:
       type: bool

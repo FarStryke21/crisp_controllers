@@ -237,6 +237,16 @@ if(BUILD_TESTING)
     Eigen3::Eigen
   )
 
+  ament_add_gtest(test_compliance_centre
+    tests/test_compliance_centre.cpp
+  )
+  target_include_directories(test_compliance_centre PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  target_link_libraries(test_compliance_centre
+    Eigen3::Eigen
+  )
+
   ament_add_gtest(test_damping_design
     tests/test_damping_design.cpp
   )
@@ -254,6 +264,14 @@ if(BUILD_TESTING)
     )
     target_compile_options(test_cartesian_controller_energy_tank PRIVATE -fno-access-control)
     target_link_libraries(test_cartesian_controller_energy_tank
+      ${PROJECT_NAME}
+      cartesian_controller_parameters
+    )
+    ament_add_gtest(test_cartesian_controller_compliance_centre
+      tests/test_cartesian_controller_compliance_centre.cpp
+    )
+    target_compile_options(test_cartesian_controller_compliance_centre PRIVATE -fno-access-control)
+    target_link_libraries(test_cartesian_controller_compliance_centre
       ${PROJECT_NAME}
       cartesian_controller_parameters
     )

@@ -14,6 +14,12 @@
  * Translation and rotation share one budget. A frame that turns with the hand turns the matrix in the base, and is
  * charged for it like a commanded turn.
  *
+ * Centre of compliance (utils/compliance_centre.hpp). Where the gains are given at a centre c, offset r from the tool point
+ * (in the base), the error is taken there, e_c = A(r) e_B, and V and W below are read on e_c: for K alone W is
+ * e_B^T A^T K A e_B / 2 = e_B^T K_tool e_B / 2, the spring's energy at the full six-component stretch of the tool point
+ * under the coupled stiffness. A move of the centre is a change of gains like a turn: it is charged what it adds, and on a
+ * hold it moves along with the turn, by the same fraction.
+ *
  * Price. A change is charged its price P. Under the clipped-spring pricing (the default) P = dV, the energy it adds. Under
  * the full-stretch pricing a rise is priced at the whole stretch between the target and the hand, not the clipped one:
  *     P = max(dV, dW),   W(R, k; e_B) = e^T K e / 2 = sum_i k_i e_i^2 / 2,
@@ -26,7 +32,8 @@
  *   2. Otherwise (a hold), P measured from the gains in force:
  *      a. every stiffness and every force limit f_i = k_i c_i that falls, falls as asked (V and W fall or stay with
  *         each of them, so a fall costs nothing; how fast the stiffness falls is the business of whoever asks for it);
- *      b. the frame turns along the geodesic by the largest fraction that keeps P <= B;
+ *      b. the frame turns along the geodesic, and the centre along the straight line, by the largest fraction that
+ *         keeps P <= B;
  *      c. the stiffnesses and force limits that rise go the largest common fraction s of their way with P <= B.
  *         V and W rise with each of them, so P does and s is unique.
  *      Both fractions are found by kBisections halvings, and the end kept is the one within the budget. Along a turn P may
@@ -67,6 +74,7 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
+#include "crisp_controllers/utils/compliance_centre.hpp"
 #include "crisp_controllers/utils/task_frame.hpp"
 
 namespace crisp_controllers {
@@ -82,18 +90,24 @@ struct Gains {
   Eigen::Quaterniond q = Eigen::Quaterniond::Identity();  ///< rotates the base into the axes the values are read along
   Vector6d k = Vector6d::Zero();                          ///< N/m, N m/rad
   Vector6d clip = Vector6d::Zero();                       ///< m, rad
+  Eigen::Vector3d centre = Eigen::Vector3d::Zero();       ///< m, the centre of compliance from the tool point, in the base
 };
+
+/** @brief The error along and about the gains' axes at their centre: Rbar^T A(centre) e_B. */
+inline Vector6d error_at(const Gains & g, const Vector6d & error_base) {
+  return task_frame::to_task(g.q.toRotationMatrix(), compliance_centre::at_centre(g.centre, error_base));
+}
 
 /** @brief V(R, k, c; e_B) in J, for the unclipped pose error in the base. */
 inline double spring_energy(const Gains & g, const Vector6d & error_base) {
-  const Vector6d e = task_frame::to_task(g.q.toRotationMatrix(), error_base).cwiseAbs();
+  const Vector6d e = error_at(g, error_base).cwiseAbs();
   const Vector6d a = e.cwiseMin(g.clip);
   return (g.k.array() * a.array() * (e.array() - 0.5 * a.array())).sum();
 }
 
 /** @brief W(R, k; e_B) = e^T K e / 2 in J, the spring's energy at the whole stretch, for the unclipped error in the base. */
 inline double stretch_energy(const Gains & g, const Vector6d & error_base) {
-  return 0.5 * g.k.dot(task_frame::to_task(g.q.toRotationMatrix(), error_base).cwiseAbs2());
+  return 0.5 * g.k.dot(error_at(g, error_base).cwiseAbs2());
 }
 
 /** @brief How a change of gains is priced (see the file comment). */
@@ -156,9 +170,10 @@ inline Admission admit(
   const auto within = [&](const Gains & g) { return price(g) <= budget; };
   const Vector6d f0 = in_force.k.cwiseProduct(in_force.clip), f1 = requested.k.cwiseProduct(requested.clip);
   const Vector6d k_low = in_force.k.cwiseMin(requested.k), f_low = f0.cwiseMin(f1);
-  const auto risen = [&](const Eigen::Quaterniond & q, double s) {
+  const auto risen = [&](const Gains & placed, double s) {
     Gains g;
-    g.q = q;
+    g.q = placed.q;
+    g.centre = placed.centre;
     if (s >= 1.0) {
       g.k = requested.k;
       g.clip = requested.clip;
@@ -174,13 +189,16 @@ inline Admission admit(
     return g;
   };
   const auto turned = [&](double s) {
-    return s >= 1.0 ? requested.q : Eigen::Quaterniond(in_force.q.slerp(s, requested.q).normalized());
+    Gains g;
+    g.q = s >= 1.0 ? requested.q : Eigen::Quaterniond(in_force.q.slerp(s, requested.q).normalized());
+    g.centre = s >= 1.0 ? requested.centre : Eigen::Vector3d(in_force.centre + s * (requested.centre - in_force.centre));
+    return g;
   };
 
   const double turn = largest_fraction([&](double s) { return within(risen(turned(s), 0.0)); });
-  const Eigen::Quaterniond q = turned(turn);
-  const double rise = largest_fraction([&](double s) { return within(risen(q, s)); });
-  out.gains = risen(q, rise);
+  const Gains placed = turned(turn);
+  const double rise = largest_fraction([&](double s) { return within(risen(placed, s)); });
+  out.gains = risen(placed, rise);
   out.paid = std::max(price(out.gains), 0.0);
   out.pending = 1.0 - std::min(turn, rise);
   return out;

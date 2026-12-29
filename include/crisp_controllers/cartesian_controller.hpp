@@ -16,6 +16,7 @@
 
 #include <controller_interface/controller_interface.hpp>
 #include <geometry_msgs/msg/accel_stamped.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/quaternion_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
@@ -25,6 +26,7 @@
 #include <pinocchio/multibody/fwd.hpp>
 #include <rclcpp/rclcpp.hpp>
 
+#include <crisp_controllers/utils/compliance_centre.hpp>
 #include <crisp_controllers/utils/damping_design.hpp>
 #include <crisp_controllers/utils/energy_tank.hpp>
 #include <crisp_controllers/utils/ros2_version.hpp>
@@ -122,6 +124,8 @@ private:
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr error_clip_sub_;
   /** @brief Subscription for the task frame (created only with use_task_frame) */
   rclcpp::Subscription<geometry_msgs::msg::QuaternionStamped>::SharedPtr task_frame_sub_;
+  /** @brief Subscription for the centre of compliance (created only with compliance_centre.enabled) */
+  rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr compliance_centre_sub_;
   /** @brief Subscription for the target twist (created only with use_target_twist) */
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr twist_sub_;
   /** @brief Subscription for the target acceleration (created only with acceleration_feedforward above 0) */
@@ -195,6 +199,21 @@ private:
   void parse_target_task_frame_();
 
   /**
+   * @brief Reads the centre of compliance in the realtime loop from the buffer: frame_id "tool" and three finite numbers
+   * (m); anything else is refused and the last valid centre is kept.
+   */
+  void parse_target_compliance_centre_();
+
+  /**
+   * @brief The centre in force this cycle in the law's frame, and the error taken there (compliance_centre.enabled; see
+   * utils/compliance_centre.hpp). Without an energy tank the centre in force is the last command.
+   */
+  void centre_error_();
+
+  /** @brief A twist in the base, in the law's frame at the centre in force. */
+  task_frame::Vector6d law_twist_(const task_frame::Vector6d & twist_base) const;
+
+  /**
    * @brief The target twist for this cycle (use_target_twist): the last message, zero once it is older than
    * target_twist_timeout, through the pose target's filter. A non-finite message is refused.
    */
@@ -259,6 +278,16 @@ private:
   Eigen::Matrix3d task_frame_R_ = Eigen::Matrix3d::Identity();
   /** @brief This cycle runs the task-frame law (use_task_frame and R_LT not exactly the identity) */
   bool task_frame_rotated_ = false;
+  realtime_tools::RealtimeBuffer<std::shared_ptr<geometry_msgs::msg::PointStamped>> target_compliance_centre_buffer_;
+  std::atomic<bool> new_target_compliance_centre_{false};
+  /** @brief The commanded centre of compliance, m, in the tool (compliance_centre.enabled) */
+  Eigen::Vector3d centre_command_ = Eigen::Vector3d::Zero();
+  /** @brief The centre in force, m, in the tool: the command, or what the energy tank let through */
+  Eigen::Vector3d centre_ = Eigen::Vector3d::Zero();
+  /** @brief The centre in force in the law's frame this cycle */
+  Eigen::Vector3d centre_law_ = Eigen::Vector3d::Zero();
+  /** @brief This cycle runs the law at a centre (compliance_centre.enabled and the centre in force not exactly zero) */
+  bool centred_ = false;
   /** @brief The clipped error along the task axes (task-frame law only) */
   task_frame::Vector6d task_error_ = task_frame::Vector6d::Zero();
   realtime_tools::RealtimeBuffer<std::shared_ptr<geometry_msgs::msg::TwistStamped>> target_twist_buffer_;
@@ -374,6 +403,8 @@ private:
   pinocchio::SE3 end_effector_pose;
   /** @brief End effector Jacobian matrix */
   pinocchio::Data::Matrix6x J;
+  /** @brief The tool point's Jacobian while the law runs at a centre (J is then the centre's) */
+  pinocchio::Data::Matrix6x J_tool_;
   /** @brief End effector Jacobian matrix pseudoinverse */
   Eigen::MatrixXd J_pinv;
   /** @brief Joint-space identity matrix */
