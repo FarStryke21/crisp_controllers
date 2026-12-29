@@ -14,16 +14,18 @@
  * Translation and rotation share one budget. A frame that turns with the hand turns the matrix in the base, and is
  * charged for it like a commanded turn.
  *
- * The gate (admit). With the budget B = max(level - floor, 0) at this cycle:
+ * The gate (admit). With the budget B, the store's level at this cycle:
  *   1. dV of the whole change <= B: all of it passes. If dV > 0 it is paid, if dV <= 0 nothing is given back.
  *   2. Otherwise (a hold), with V_0 the energy of the gains in force:
- *      a. every stiffness and every force limit f_i = k_i c_i that falls, falls at once (V falls with each of them);
+ *      a. every stiffness and every force limit f_i = k_i c_i that falls, falls as asked (V falls with each of them,
+ *         so a fall costs nothing; how fast the stiffness falls is the business of whoever asks for it);
  *      b. the frame turns along the geodesic by the largest fraction that keeps V <= V_0 + B;
  *      c. the stiffnesses and force limits that rise go the largest common fraction s of their way with V <= V_0 + B.
  *         V rises with each of them, so s is unique.
  *      Both fractions are found by kBisections halvings, and the end kept is the one within the budget. Along a turn V may
  *      cross the budget more than once; then what is found is one of the crossings, not always the last. What is left is
- *      asked for again on the next cycle. No more than B is paid.
+ *      asked for again on the next cycle. No more than B is paid, so no cycle adds more than the store holds, and the
+ *      store never holds more than its ceiling.
  * Force limits, not clips, are interpolated: with k and c both linear, a change from 100 N/m at 60 mm to 500 N/m at 12 mm
  * (6 N at both ends) would pass through 10.8 N. The clip c = f / k lies between its two ends, whatever part has passed.
  * The matrix keeps the eigenvalues k_i, each between its old and its requested value, on orthogonal axes, so it stays
@@ -36,7 +38,8 @@
  * target does at the far ends of the two elements, f_s v_target + f_d u (and the inertia term's m a v). Then
  *     power into the arm + dV/dt = operator's power + (energy added by gain changes) - d (u - v)^2,
  * so if gain changes are paid from that heat, the arm and its spring never receive more than the operator put in, plus the
- * tank's initial level. d v^2 would be wrong: an arm that moves with its target loses nothing in the damper, yet d v^2 is
+ * tank's initial level. The controller starts the store full at its ceiling: one release of the ceiling at once is
+ * accepted, at any time, and never more. d v^2 would be wrong: an arm that moves with its target loses nothing in the damper, yet d v^2 is
  * large. d (v_target - v)^2 would be wrong where the law passes on only a share of the target's velocity.
  * The force is held over a cycle while v changes, so the heat of a cycle is f_d . (u - (v_n + v_n+1) / 2) dt: it is counted
  * one cycle later, when v_n+1 is known. A cycle in which the held force works the other way counts as a debt, which later
@@ -229,9 +232,8 @@ private:
 class EnergyTank {
 public:
   /** @brief Empty of history, at `initial`. The first request is taken as the gains in force, without payment. */
-  void reset(double initial, double ceiling, double floor) {
+  void reset(double initial, double ceiling) {
     ceiling_ = std::max(ceiling, 0.0);
-    floor_ = std::clamp(floor, 0.0, ceiling_);
     level_ = std::clamp(initial, 0.0, ceiling_);
     in_force_.reset();
     added_ = credited_ = 0.0;
@@ -249,7 +251,7 @@ public:
   Admission request(const Gains & requested, const Vector6d & error_base) {
     Admission out;
     if (in_force_) {
-      out = admit(*in_force_, requested, error_base, std::max(level_ - floor_, 0.0));
+      out = admit(*in_force_, requested, error_base, level_);
     } else {
       out.gains = requested;
     }
@@ -266,7 +268,7 @@ public:
   double credited() const { return credited_; }
 
 private:
-  double level_ = 0.0, ceiling_ = 0.0, floor_ = 0.0;
+  double level_ = 0.0, ceiling_ = 0.0;
   double added_ = 0.0, credited_ = 0.0;
   std::optional<Gains> in_force_;
 };

@@ -55,7 +55,7 @@ TEST(CartesianControllerEnergyTank, TorquesAreIdenticalWhileNothingIsHeld) {
     for (const bool twist : {true, false}) {
       const std::vector<rclcpp::Parameter> p = {
         {"use_local_jacobian", local}, {"use_target_twist", twist}, {"use_task_frame", true},
-        {"energy_tank.initial_j", 100.0}, {"energy_tank.ceiling_j", 100.0}};
+        {"energy_tank.ceiling_j", 100.0}};
       auto on = p;
       on.emplace_back("energy_tank.enabled", true);
       Bench without(p), with_tank(on);
@@ -70,7 +70,7 @@ TEST(CartesianControllerEnergyTank, TorquesAreIdenticalWhileNothingIsHeld) {
   }
 }
 
-// With the trial's budget the same run is held in places; it never adds more than the start and the damping gave.
+// With the default ceiling the same run is held in places; it never adds more than the full start and the damping gave.
 TEST(CartesianControllerEnergyTank, AScriptedRunStaysWithinItsBudget) {
   for (const bool frame : {true, false}) {
     Bench b(with(true, {{"use_task_frame", frame}}));
@@ -92,7 +92,7 @@ TEST(CartesianControllerEnergyTank, AScriptedRunStaysWithinItsBudget) {
       held += b.controller->admission_.held();
       ASSERT_GE(tank.level(), 0.0);
       ASSERT_LE(tank.level(), 0.2);
-      ASSERT_LE(tank.added(), 0.1 + tank.credited() + 1e-9);
+      ASSERT_LE(tank.added(), 0.2 + tank.credited() + 1e-9);
       // The law runs on what the tank let through.
       ASSERT_TRUE(Vector6d(b.controller->stiffness.diagonal()) == b.controller->admission_.gains.k);
       ASSERT_TRUE(Vector6d(b.controller->max_delta_) == b.controller->admission_.gains.clip);
@@ -106,7 +106,7 @@ TEST(CartesianControllerEnergyTank, AScriptedRunStaysWithinItsBudget) {
 // The arbiter's return to nominal against a stopped arm: the force grows by what the tank pays for, and once the arm and
 // the target have come together the rest passes.
 TEST(CartesianControllerEnergyTank, AReturnToNominalInContactIsHeld) {
-  Bench b(with(true)), plain(with(false));
+  Bench b(with(true, {{"energy_tank.ceiling_j", 0.08}})), plain(with(false));
   ASSERT_TRUE(b.configured);
   const Eigen::Vector3d start = blocked(b);
   blocked(plain);
@@ -125,7 +125,7 @@ TEST(CartesianControllerEnergyTank, AReturnToNominalInContactIsHeld) {
   const double force = b.controller->task_error_[0] * b.controller->stiffness(0, 0);
   EXPECT_NEAR(plain.controller->task_error_[0] * plain.controller->stiffness(0, 0), 18.0, 0.01);
   EXPECT_TRUE(b.controller->admission_.held());
-  EXPECT_NEAR(added, 0.08, 1e-6);  // 0.1 J at the start, the floor 0.02 J
+  EXPECT_NEAR(added, 0.08, 1e-6);  // the store, full at the start
   EXPECT_GT(force, before);
   EXPECT_LT(force, 5.0);
 
@@ -141,7 +141,7 @@ TEST(CartesianControllerEnergyTank, AReturnToNominalInContactIsHeld) {
 }
 
 TEST(CartesianControllerEnergyTank, SofteningInContactPassesOnTheSameCycle) {
-  Bench b(with(true, {{"energy_tank.initial_j", 0.0}}));
+  Bench b(with(true, {{"energy_tank.ceiling_j", 0.0}}));
   blocked(b);
   b.set_stiffness({50, 50, 50, 2, 2, 2});
   b.set_clip({0.005, 0.005, 0.005, 0.02, 0.02, 0.02});
@@ -153,7 +153,7 @@ TEST(CartesianControllerEnergyTank, SofteningInContactPassesOnTheSameCycle) {
 
 // A parameter that changes the stiffness while running passes the same gate, and a clip cannot be switched off from under it.
 TEST(CartesianControllerEnergyTank, ParametersPassTheGateToo) {
-  Bench b(with(true, {{"energy_tank.initial_j", 0.0}, {"task.k_pos_x", 100.0}}));
+  Bench b(with(true, {{"energy_tank.ceiling_j", 0.0}, {"task.k_pos_x", 100.0}}));
   b.update();
   b.set_pose(b.position() + 0.05 * (b.orientation() * Eigen::Vector3d::UnitX()), b.orientation());
   for (int n = 0; n < 50; ++n) {
@@ -170,7 +170,7 @@ TEST(CartesianControllerEnergyTank, ParametersPassTheGateToo) {
 }
 
 TEST(CartesianControllerEnergyTank, TheStateMessageIsTheGainsInForce) {
-  Bench b(with(true));
+  Bench b(with(true, {{"energy_tank.ceiling_j", 0.08}}));
   blocked(b);
   b.set_stiffness(kNominal);
   b.set_clip(kNominalClip);
@@ -185,15 +185,13 @@ TEST(CartesianControllerEnergyTank, TheStateMessageIsTheGainsInForce) {
     EXPECT_NEAR(data[6 + i], g.clip[i], 1e-6);
   }
   EXPECT_NEAR(Eigen::Quaterniond(data[15], data[12], data[13], data[14]).angularDistance(b.orientation()), 0.0, 1e-6);
-  EXPECT_NEAR(data[16], 0.02, 1e-6);
+  EXPECT_NEAR(data[16], 0.0, 1e-6);
   EXPECT_LE(data[19], 0.08 + data[20] + 1e-9);
 }
 
 TEST(CartesianControllerEnergyTank, RefusesSettingsItCannotKeep) {
   EXPECT_FALSE(Bench(with(true, {{"limit_error", false}, {"use_target_twist", false}})).configured);
   EXPECT_FALSE(Bench(with(true, {{"use_operational_space", true}})).configured);
-  EXPECT_FALSE(Bench(with(true, {{"energy_tank.floor_j", 0.3}})).configured);
-  EXPECT_FALSE(Bench(with(true, {{"energy_tank.initial_j", 0.3}})).configured);
 }
 
 int main(int argc, char ** argv) {

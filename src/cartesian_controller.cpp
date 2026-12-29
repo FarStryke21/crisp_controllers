@@ -718,20 +718,14 @@ CartesianController::on_configure(const rclcpp_lifecycle::State & /*previous_sta
         "energy_tank needs limit_error and is not available with use_operational_space: it counts the clipped spring's energy.");
       return CallbackReturn::ERROR;
     }
-    if (!(tank.floor_j < tank.ceiling_j) || tank.initial_j > tank.ceiling_j) {
-      RCLCPP_ERROR(get_node()->get_logger(),
-        "energy_tank: floor_j %.3f must be below ceiling_j %.3f, and initial_j %.3f not above it.",
-        tank.floor_j, tank.ceiling_j, tank.initial_j);
-      return CallbackReturn::ERROR;
-    }
     const auto tank_topic = tank.topic.empty() ? std::string("gains_in_force") : tank.topic;
     energy_tank_publisher_ =
       std::make_shared<realtime_tools::RealtimePublisher<std_msgs::msg::Float64MultiArray>>(
         get_node()->create_publisher<std_msgs::msg::Float64MultiArray>(tank_topic, rclcpp::QoS(1)));
     energy_tank_msg_.data.assign(21, 0.0);
     RCLCPP_INFO(get_node()->get_logger(),
-      "Energy tank ON: initial %.3f J, ceiling %.3f J, floor %.3f J; gains in force on %s at %.0f Hz",
-      tank.initial_j, tank.ceiling_j, tank.floor_j, tank_topic.c_str(), tank.publish_rate);
+      "Energy tank ON: ceiling %.4f J, full at each activation; gains in force on %s at %.0f Hz",
+      tank.ceiling_j, tank_topic.c_str(), tank.publish_rate);
   } else {
     RCLCPP_INFO(get_node()->get_logger(), "Energy tank OFF (energy_tank.enabled false): gain changes apply at once");
   }
@@ -912,7 +906,7 @@ CartesianController::on_activate(const rclcpp_lifecycle::State & /*previous_stat
   target_acceleration_.setZero();
   target_acceleration_time_.reset();
   desired_acceleration_.setZero();
-  energy_tank_.reset(params_.energy_tank.initial_j, params_.energy_tank.ceiling_j, params_.energy_tank.floor_j);
+  energy_tank_.reset(params_.energy_tank.ceiling_j, params_.energy_tank.ceiling_j);
   damping_work_.reset();
   energy_tank_publish_time_.reset();
   std::fill(energy_tank_msg_.data.begin(), energy_tank_msg_.data.end(), 0.0);

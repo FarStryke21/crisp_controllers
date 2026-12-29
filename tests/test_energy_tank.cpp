@@ -63,9 +63,9 @@ tf::Matrix6d matrix(const et::Gains & g) {
   return tf::matrix_from_task_diagonal(g.q.toRotationMatrix(), g.k);
 }
 
-et::EnergyTank tank_at(double level, double ceiling = 0.2, double floor = 0.02) {
+et::EnergyTank tank_at(double level, double ceiling = 0.2) {
   et::EnergyTank t;
-  t.reset(level, ceiling, floor);
+  t.reset(level, ceiling);
   return t;
 }
 
@@ -136,12 +136,26 @@ TEST(EnergyTank, StiffeningAtALargeErrorHoldsAndCompletesAsTheTankFills) {
     a = t.request(stiff, e);
     EXPECT_GE(a.gains.k[0], last - 1e-9);
     last = a.gains.k[0];
-    EXPECT_NEAR(t.added(), std::clamp(heat - 0.02, 0.0, needed), 1e-9);  // the floor stays in the tank
+    EXPECT_NEAR(t.added(), std::min(heat, needed), 1e-9);
     ++cycles;
   }
   expect_same(a.gains, stiff);
-  EXPECT_NEAR(heat, needed + 0.02, 0.0011);
+  EXPECT_NEAR(heat, needed, 0.0011);
   EXPECT_NEAR(t.added(), needed, 1e-9);
+}
+
+// The same rise with the store full: it is paid at once.
+TEST(EnergyTank, StiffeningAtALargeErrorIsPaidByAFullTank) {
+  const Vector6d e = x_error(0.03);
+  const et::Gains soft = gains(150.0, 0.03), stiff = gains(600.0, 0.03);
+  const double needed = et::spring_energy(stiff, e) - et::spring_energy(soft, e);  // 0.2025 J
+  et::EnergyTank t = tank_at(0.25, 0.25);
+  t.request(soft, e);
+  const et::Admission a = t.request(stiff, e);
+  expect_same(a.gains, stiff);
+  EXPECT_FALSE(a.held());
+  EXPECT_NEAR(a.paid, needed, 1e-12);
+  EXPECT_NEAR(t.level(), 0.25 - needed, 1e-12);
 }
 
 TEST(EnergyTank, SofteningAlwaysPassesAndGivesNothingBack) {
@@ -195,13 +209,13 @@ TEST(EnergyTank, AFrameTurnAtConstantEigenvaluesIsCharged) {
   EXPECT_FALSE(rich.request(across, e).held());
   EXPECT_NEAR(rich.level(), 0.1, 1e-12);
 
-  et::EnergyTank poor = tank_at(0.05);  // 0.03 J to spend: sin^2(angle) = 0.3
+  et::EnergyTank poor = tank_at(0.03);  // 0.03 J to spend: sin^2(angle) = 0.3
   poor.request(across, e);
   const et::Admission part = poor.request(along, e);
   EXPECT_TRUE(part.held());
   EXPECT_NEAR(part.paid, 0.03, 1e-9);
   EXPECT_NEAR(part.gains.q.angularDistance(across.q), std::asin(std::sqrt(0.3)), 1e-6);
-  EXPECT_NEAR(poor.level(), 0.02, 1e-9);
+  EXPECT_NEAR(poor.level(), 0.0, 1e-9);
 }
 
 // The arbiter's return to nominal at the worst moment recorded: 600 N/m and 30 mm asked for at 69 mm of error.
@@ -219,8 +233,8 @@ TEST(EnergyTank, AReturnToNominalAtALargeErrorIsHeldToTheBudget) {
     EXPECT_TRUE(a.held());
     added += a.paid;
   }
-  EXPECT_NEAR(added, 0.18, 1e-9);
-  EXPECT_NEAR(t.level(), 0.02, 1e-9);
+  EXPECT_NEAR(added, 0.2, 1e-9);
+  EXPECT_NEAR(t.level(), 0.0, 1e-9);
 }
 
 // Whatever passes lies between the gains in force and those asked for, and is affordable; the matrix stays positive definite.
@@ -441,4 +455,30 @@ TEST(EnergyTank, GainChangesNeverAddMoreThanTheDampingTookOut) {
     }
   }
   EXPECT_GT(held, cycles / 20);
+}
+
+// Random requests at random errors from a store full at a random ceiling, filled at random: no cycle adds more spring
+// energy than the store held before it, so none adds more than the ceiling, and the store pays exactly what was added.
+TEST(EnergyTank, NoCycleAddsMoreThanTheStoreHolds) {
+  std::mt19937 gen(8);
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  for (int run = 0; run < 200; ++run) {
+    const double ceiling = 0.2 * u(gen);
+    et::EnergyTank t = tank_at(ceiling, ceiling);
+    et::Gains in_force = any_gains(gen);
+    t.request(in_force, Vector6d::Zero());
+    for (int n = 0; n < 100; ++n) {
+      const et::Gains asked = any_gains(gen);
+      const Vector6d e = any_error(gen);
+      const double before = t.level();
+      const et::Admission a = t.request(asked, e);
+      const double dv = et::spring_energy(a.gains, e) - et::spring_energy(in_force, e);
+      ASSERT_LE(dv, before + 1e-12);
+      ASSERT_LE(dv, ceiling + 1e-12);
+      ASSERT_GE(t.level(), 0.0);
+      ASSERT_NEAR(t.level(), before - std::max(dv, 0.0), 1e-12);
+      in_force = a.gains;
+      t.fill(0.01 * u(gen));
+    }
+  }
 }

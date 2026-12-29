@@ -491,26 +491,12 @@ cartesian_controller:
       type: bool
       default_value: false
       read_only: true
-      description: "Energy tank (default false: the law is unchanged). With true, a change of the stiffness, the frame it is read in or the error clip that adds energy to the virtual spring at the present pose error is paid from a store that only the law's damping fills; what the store cannot pay for is held back and tried again every cycle. Decreases always pass. It acts on the values the controller would apply, whoever asked for them (topics or parameters), after the frame's rate limit, translation and rotation together. The energy of a moving pose target is not charged. Until the first cycle after activation has set the gains nothing is charged. Needs limit_error, and keeps the clip on while the controller runs; not available with use_operational_space, whose task force is not the spring's. See include/crisp_controllers/utils/energy_tank.hpp. Read only: set at configure."
-    initial_j:
-      type: double
-      default_value: 0.1
-      read_only: true
-      description: "Level [J] at each activation. Between 0 and ceiling_j."
-      validation:
-        bounds<>: [0.0, 100.0]
+      description: "Energy tank (default false: the law is unchanged). With true, a change of the stiffness, the frame it is read in or the error clip that adds energy to the virtual spring at the present pose error is paid from a store that only the law's damping fills; what the store cannot pay for is held back and tried again every cycle. A change that adds no energy passes whole, and a stiffness or force limit that falls falls as asked even while a rise is held: the tank bounds energy, not how fast a value changes. It acts on the values the controller would apply, whoever asked for them (topics or parameters), after the frame's rate limit, translation and rotation together. The energy of a moving pose target is not charged. Until the first cycle after activation has set the gains nothing is charged. Needs limit_error, and keeps the clip on while the controller runs; not available with use_operational_space, whose task force is not the spring's. See include/crisp_controllers/utils/energy_tank.hpp. Read only: set at configure."
     ceiling_j:
       type: double
       default_value: 0.2
       read_only: true
-      description: "Largest level [J]; the damping's energy beyond it is lost to the tank. ceiling_j - floor_j is the most that gain changes can add at once."
-      validation:
-        bounds<>: [0.0, 100.0]
-    floor_j:
-      type: double
-      default_value: 0.02
-      read_only: true
-      description: "Level [J] down to which a change is paid for. Below ceiling_j."
+      description: "Largest level [J], and the level at each activation: the most that gain changes can add at once. The damping's energy beyond it is lost to the tank."
       validation:
         bounds<>: [0.0, 100.0]
     topic:
