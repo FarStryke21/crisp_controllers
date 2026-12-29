@@ -195,7 +195,7 @@ TEST(CartesianControllerDamping, ASlideUnderModalDampingPushesAlongTheNormalByTh
   for (const char * design : {"modal", "per_axis"}) {
     for (const double phi : {1.0, 0.7}) {
       Bench b({{"task.damping_ratio", 1.0}, {"task.damping_design", design}, {"use_target_twist", true},
-               {"twist_feedforward", phi}, {"filter.target_pose", 0.0}});
+               {"twist_feedforward", phi}});
       ASSERT_TRUE(b.configured);
       b.set_stiffness({900, 100, 900, 30, 30, 30});
       b.update();
@@ -208,7 +208,10 @@ TEST(CartesianControllerDamping, ASlideUnderModalDampingPushesAlongTheNormalByTh
       const Eigen::Matrix3d R = b.orientation().toRotationMatrix();
       b.set_pose(b.position(), b.orientation());
       b.set_twist(R * vd.head<3>(), Eigen::Vector3d::Zero());
-      b.update();
+      for (int n = 0; n < 40; ++n) {  // the target filter's least smoothing (0.1 per cycle) leaves 0.1^40 of the twist
+        b.set_pose(b.position(), b.orientation());
+        b.update();
+      }
 
       const Eigen::Matrix<double, 6, 1> v = c.J * b.dq;
       ASSERT_LT((v - vd).cwiseAbs().maxCoeff(), 1e-9);
