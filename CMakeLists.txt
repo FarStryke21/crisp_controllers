@@ -237,6 +237,16 @@ if(BUILD_TESTING)
     Eigen3::Eigen
   )
 
+  ament_add_gtest(test_damping_design
+    tests/test_damping_design.cpp
+  )
+  target_include_directories(test_damping_design PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  )
+  target_link_libraries(test_damping_design
+    Eigen3::Eigen
+  )
+
   # The controller itself on a bench of its own, driven through its private buffers. Needs the interface classes of Jazzy.
   if(rclcpp_VERSION VERSION_GREATER_EQUAL 28)
     ament_add_gtest(test_cartesian_controller_energy_tank

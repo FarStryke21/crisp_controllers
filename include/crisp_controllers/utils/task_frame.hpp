@@ -19,9 +19,10 @@
  *   * With Rbar = blkdiag(R, R) (one rotation for the translational and the rotational triplets) and e_L, v_L the law's
  *     6-vector pose error and twist (J dq) in L:
  *        e_T = Rbar^T e_L,  e_T <- clamp(e_T, -clip, clip) per task axis,  v_T = Rbar^T v_L,
- *        w_T = k o e_T - d o v_T  (o: per-axis product),  w_L = Rbar w_T,  tau = J_L^T w_L  (as before).
+ *        w_T = k o e_T - D_T v_T  (o: per-axis product),  w_L = Rbar w_T,  tau = J_L^T w_L  (as before).
  *     The stiffness seen in L is Rbar diag(k) Rbar^T, symmetric, with eigenvalues k and eigenvectors the task axes.
- *     The damping from a ratio uses the effective mass along the task axes: diag(Rbar^T Lambda_L Rbar).
+ *     D_T is the damping matrix along and about the task axes, diagonal for the per-axis design (utils/damping_design.hpp),
+ *     from the inertia along the task axes, Rbar^T Lambda_L Rbar.
  *     R = I gives exactly the law without a task frame.
  *
  * Worked example. Tool tilted 30 deg about the base y axis (R_BE = Ry(30 deg)), task frame = the base (frame_id "base",
@@ -152,7 +153,7 @@ inline Matrix6d matrix_to_task(const Eigen::Matrix3d & R, const Matrix6d & A_law
   return Rbar.transpose() * A_law * Rbar;
 }
 
-/** @brief Rbar diag(values) Rbar^T: the stiffness (or damping) the task-frame law presents in the law frame. */
+/** @brief Rbar diag(values) Rbar^T: the stiffness the task-frame law presents in the law frame. */
 inline Matrix6d matrix_from_task_diagonal(const Eigen::Matrix3d & R, const Vector6d & values) {
   Matrix6d Rbar = Matrix6d::Zero();
   Rbar.topLeftCorner<3, 3>() = R;
@@ -166,19 +167,19 @@ inline Vector6d clip(const Vector6d & e, const Vector6d & max_delta) {
 }
 
 /**
- * @brief The impedance wrench in the law frame: w_L = Rbar (k o clip(Rbar^T e_L) - d o (Rbar^T v_L)).
+ * @brief The impedance wrench in the law frame: w_L = Rbar (k o clip(Rbar^T e_L) - D (Rbar^T v_L)).
  * @param R the task axes in the law frame (R_LT)
  * @param error_law the pose error in the law frame (unclipped)
  * @param limit_error clip along the task axes (the controller's limit_error)
  * @param max_delta the six clips along and about the task axes (m, rad)
  * @param k the six stiffness values along and about the task axes
- * @param d the six damping values along and about the task axes
+ * @param D the damping matrix along and about the task axes
  * @param twist_law the end effector's twist J dq in the law frame
  * @param error_task_out if given, the clipped error along the task axes
  */
 inline Vector6d impedance_wrench(
   const Eigen::Matrix3d & R, const Vector6d & error_law, bool limit_error, const Vector6d & max_delta,
-  const Vector6d & k, const Vector6d & d, const Vector6d & twist_law, Vector6d * error_task_out = nullptr) {
+  const Vector6d & k, const Matrix6d & D, const Vector6d & twist_law, Vector6d * error_task_out = nullptr) {
   Vector6d e_task = to_task(R, error_law);
   if (limit_error) {
     e_task = clip(e_task, max_delta);
@@ -187,7 +188,7 @@ inline Vector6d impedance_wrench(
     *error_task_out = e_task;
   }
   const Vector6d v_task = to_task(R, twist_law);
-  const Vector6d w_task = k.cwiseProduct(e_task) - d.cwiseProduct(v_task);
+  const Vector6d w_task = k.cwiseProduct(e_task) - D * v_task;
   return from_task(R, w_task);
 }
 

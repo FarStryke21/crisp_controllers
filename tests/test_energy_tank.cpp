@@ -88,7 +88,7 @@ TEST(EnergyTank, SpringEnergyIsTheWorkOfTheForceApplied) {
     const int steps = 2000;
     for (int i = 0; i < steps; ++i) {
       const Vector6d at = (i + 0.5) / steps * e;
-      const Vector6d force = tf::impedance_wrench(R, at, true, g.clip, g.k, Vector6d::Zero(), Vector6d::Zero());
+      const Vector6d force = tf::impedance_wrench(R, at, true, g.clip, g.k, tf::Matrix6d::Zero(), Vector6d::Zero());
       work += force.dot(e) / steps;
     }
     EXPECT_NEAR(et::spring_energy(g, e), work, 1e-5 * (1.0 + work));
@@ -317,7 +317,7 @@ struct Arm {
     const Eigen::Matrix3d R = g.q.toRotationMatrix();
     const Eigen::Matrix3d I = Eigen::Matrix3d::Identity();
     const Vector6d m = tf::matrix_to_task(R, tf::Matrix6d(mass.asDiagonal())).diagonal();
-    const Vector6d d = 2.0 * ratio * g.k.cwiseProduct(m).cwiseSqrt();
+    const tf::Matrix6d d = (2.0 * ratio * g.k.cwiseProduct(m).cwiseSqrt()).asDiagonal();
     Vector6d e_task;
     const Vector6d w = tt::impedance_wrench(
       R, target - x, g.clip, clip0, g.k, d, m, v, target_twist, target_acceleration, &e_task);
@@ -345,7 +345,8 @@ TEST(EnergyTank, TheDamperIsTheLawsOwn) {
     const et::Gains g = any_gains(gen);
     const Eigen::Matrix3d R = g.q.toRotationMatrix(), R_base_law = any_rotation(gen).toRotationMatrix();
     const Vector6d e = any_error(gen), v = any_error(gen, 0.3, 0.5), u_law = any_error(gen, 0.5, 0.5);
-    const Vector6d d = Vector6d::Constant(120.0), clip0 = Vector6d::Constant(0.03);
+    const tf::Matrix6d d = 120.0 * tf::Matrix6d::Identity();
+    const Vector6d clip0 = Vector6d::Constant(0.03);
     Vector6d e_task;
     const Vector6d w = tt::impedance_wrench(R, e, g.clip, clip0, g.k, d, v, u_law, &e_task);
     const Vector6d u_task = tt::clip_share(g.clip, clip0).cwiseProduct(tf::to_task(R, u_law));
@@ -366,7 +367,7 @@ TEST(EnergyTank, TheDamperIsTheLawsOwn) {
 
     const Vector6d plain = tf::impedance_wrench(R, e, true, g.clip, g.k, d, v, &e_task);
     const et::Damper P = et::damper(R, I, plain, e_task, g.k, d, v, Vector6d::Zero(), Vector6d::Zero());
-    ASSERT_LT((P.force + d.cwiseProduct(v)).cwiseAbs().maxCoeff(), 1e-9);
+    ASSERT_LT((P.force + d * v).cwiseAbs().maxCoeff(), 1e-9);
     ASSERT_EQ(P.far_end.cwiseAbs().maxCoeff(), 0.0);
 
     const Vector6d along = tt::impedance_wrench(

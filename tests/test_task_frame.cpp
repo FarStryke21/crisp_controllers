@@ -57,7 +57,7 @@ TEST(TaskFrame, IdentityIsThePlainLawBitForBit) {
       clip[i] = 0.05 + 0.04 * u(gen);
     }
     const bool limit = n % 3 != 0;
-    const Vector6d w = tf::impedance_wrench(I, e, limit, clip, k, d, v);
+    const Vector6d w = tf::impedance_wrench(I, e, limit, clip, k, Matrix6d(d.asDiagonal()), v);
     const Vector6d w0 = plain_wrench(e, limit, clip, k, d, v);
     for (int i = 0; i < 6; ++i) {
       EXPECT_EQ(w[i], w0[i]) << "case " << n << " axis " << i;
@@ -87,7 +87,7 @@ TEST(TaskFrame, NinetyDegreesAboutToolZSwapsXAndY) {
   EXPECT_NEAR((K - Matrix6d(expect.asDiagonal())).cwiseAbs().maxCoeff(), 0.0, 1e-9);
   // 1 cm along the tool's y: 6 N back along the tool's y
   const Vector6d w = tf::impedance_wrench(R, v6(0, 0.01, 0, 0, 0, 0), true, Vector6d::Constant(0.1), k,
-                                          Vector6d::Zero(), Vector6d::Zero());
+                                          Matrix6d::Zero(), Vector6d::Zero());
   EXPECT_NEAR(w[0], 0.0, 1e-12);
   EXPECT_NEAR(w[1], 6.0, 1e-12);
 }
@@ -108,7 +108,7 @@ TEST(TaskFrame, WorkedExampleThirtyDegreeTiltBaseFrame) {
   Vector6d e;
   e << e_tool, 0, 0, 0;
   Vector6d e_task;
-  const Vector6d w = tf::impedance_wrench(R, e, true, v6(0.03, 0.03, 0.03, 0.1, 0.1, 0.1), k, Vector6d::Zero(),
+  const Vector6d w = tf::impedance_wrench(R, e, true, v6(0.03, 0.03, 0.03, 0.1, 0.1, 0.1), k, Matrix6d::Zero(),
                                           Vector6d::Zero(), &e_task);
   EXPECT_NEAR(e_task[0], 0.001, 1e-15);
   EXPECT_NEAR(w[0], 0.6 * c, 1e-12);   // 0.520 N on tool x
@@ -139,7 +139,7 @@ TEST(TaskFrame, ClipSaturatesAlongTaskAxisObliqueToTheTool) {
   // 30 mm along task x
   const Vector6d e = v6(0.03 * r, 0.03 * r, 0, 0, 0, 0);
   Vector6d e_task;
-  const Vector6d w = tf::impedance_wrench(R, e, true, clip, k, Vector6d::Zero(), Vector6d::Zero(), &e_task);
+  const Vector6d w = tf::impedance_wrench(R, e, true, clip, k, Matrix6d::Zero(), Vector6d::Zero(), &e_task);
   EXPECT_NEAR(e_task[0], 0.010, 1e-15);
   EXPECT_NEAR(w.head<3>().norm(), 6.0, 1e-12);          // 600 N/m x 10 mm, along task x
   EXPECT_NEAR(w[0], 6.0 * r, 1e-12);
@@ -149,11 +149,11 @@ TEST(TaskFrame, ClipSaturatesAlongTaskAxisObliqueToTheTool) {
   EXPECT_GT(std::abs(w_tool[1] - w[1]), 1.0);
   // 30 mm along task y: under its own 30 mm clip, 18 N, untouched by the 10 mm clip of task x
   const Vector6d e_y = v6(-0.03 * r, 0.03 * r, 0, 0, 0, 0);
-  const Vector6d w_y = tf::impedance_wrench(R, e_y, true, clip, k, Vector6d::Zero(), Vector6d::Zero());
+  const Vector6d w_y = tf::impedance_wrench(R, e_y, true, clip, k, Matrix6d::Zero(), Vector6d::Zero());
   EXPECT_NEAR(w_y.head<3>().norm(), 18.0, 1e-9);
   // a combined error: each task axis saturates on its own
   const Vector6d e_xy = e + e_y * (2.0 / 3.0);
-  const Vector6d w_xy = tf::impedance_wrench(R, e_xy, true, clip, k, Vector6d::Zero(), Vector6d::Zero(), &e_task);
+  const Vector6d w_xy = tf::impedance_wrench(R, e_xy, true, clip, k, Matrix6d::Zero(), Vector6d::Zero(), &e_task);
   EXPECT_NEAR(e_task[0], 0.010, 1e-15);
   EXPECT_NEAR(e_task[1], 0.020, 1e-15);
   EXPECT_NEAR(w_xy.head<3>().norm(), std::hypot(6.0, 12.0), 1e-9);
@@ -226,7 +226,7 @@ TEST(TaskFrame, DampingTermIsPassive) {
       v[i] = u(gen);
     }
     const Vector6d w = tf::impedance_wrench(R, Vector6d::Zero(), true, Vector6d::Constant(0.03), Vector6d::Zero(),
-                                            d, v);
+                                            Matrix6d(d.asDiagonal()), v);
     EXPECT_LE(v.dot(w), 1e-12) << "damping must not inject power";
     // and it equals -Rbar diag(d) Rbar^T v
     EXPECT_LT((w + tf::matrix_from_task_diagonal(R, d) * v).cwiseAbs().maxCoeff(), 1e-10);
@@ -331,16 +331,16 @@ TEST(TaskFrame, ForceStepUnderAFrameTurnIsBoundedBySpanTimesSine) {
     const Eigen::Matrix3d Rd = about(Eigen::Vector3d(u(gen), u(gen), u(gen)), theta).toRotationMatrix();
     const Eigen::Matrix3d R1 = Rd * R0;
     const Vector6d e = v6(0.02 * u(gen), 0.02 * u(gen), 0.02 * u(gen), 0, 0, 0);
-    const Vector6d w0 = tf::impedance_wrench(R0, e, false, Vector6d::Zero(), k, Vector6d::Zero(), Vector6d::Zero());
-    const Vector6d w1 = tf::impedance_wrench(R1, e, false, Vector6d::Zero(), k, Vector6d::Zero(), Vector6d::Zero());
+    const Vector6d w0 = tf::impedance_wrench(R0, e, false, Vector6d::Zero(), k, Matrix6d::Zero(), Vector6d::Zero());
+    const Vector6d w1 = tf::impedance_wrench(R1, e, false, Vector6d::Zero(), k, Matrix6d::Zero(), Vector6d::Zero());
     EXPECT_LE((w1 - w0).head<3>().norm(), (600.0 - 150.0) * std::sin(theta) * e.head<3>().norm() + 1e-12);
   }
   // the bound is reached: 4 N held on a 150 N/m axis, the frame turned 45 deg toward the 600 N/m axis in its plane
   const Vector6d e = v6(0, 4.0 / 150.0, 0, 0, 0, 0);
   const Eigen::Matrix3d R1 = about(Eigen::Vector3d::UnitZ(), kPi / 4).toRotationMatrix();
   const Vector6d w0 = tf::impedance_wrench(Eigen::Matrix3d::Identity(), e, false, Vector6d::Zero(), k,
-                                           Vector6d::Zero(), Vector6d::Zero());
-  const Vector6d w1 = tf::impedance_wrench(R1, e, false, Vector6d::Zero(), k, Vector6d::Zero(), Vector6d::Zero());
+                                           Matrix6d::Zero(), Vector6d::Zero());
+  const Vector6d w1 = tf::impedance_wrench(R1, e, false, Vector6d::Zero(), k, Matrix6d::Zero(), Vector6d::Zero());
   EXPECT_NEAR(w0[1], 4.0, 1e-12);
   EXPECT_NEAR((w1 - w0).head<3>().norm(), 450.0 * std::sin(kPi / 4) * (4.0 / 150.0), 1e-9);  // 8.49 N
 }
@@ -357,7 +357,8 @@ TEST(TaskFrame, MatchesTheNumpyReference) {
     Vector6d e_task;
     const Vector6d w = tf::impedance_wrench(
       R, Eigen::Map<const Vector6d>(c.error), c.limit_error, Eigen::Map<const Vector6d>(c.clip),
-      Eigen::Map<const Vector6d>(c.k), Eigen::Map<const Vector6d>(c.d), Eigen::Map<const Vector6d>(c.twist), &e_task);
+      Eigen::Map<const Vector6d>(c.k), Matrix6d(Eigen::Map<const Vector6d>(c.d).asDiagonal()),
+      Eigen::Map<const Vector6d>(c.twist), &e_task);
     EXPECT_LT((w - Eigen::Map<const Vector6d>(c.wrench)).cwiseAbs().maxCoeff(), 1e-9) << "case " << n;
     EXPECT_LT((e_task - Eigen::Map<const Vector6d>(c.error_task)).cwiseAbs().maxCoeff(), 1e-14) << "case " << n;
     const Eigen::Map<const Eigen::Matrix<double, 6, 6, Eigen::RowMajor>> Lam(c.lambda);

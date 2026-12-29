@@ -10,6 +10,7 @@ namespace et = crisp_controllers::energy_tank;
 using bench::Bench;
 using bench::Vector7d;
 using et::Vector6d;
+using Matrix6d = crisp_controllers::task_frame::Matrix6d;
 
 namespace {
 
@@ -178,7 +179,7 @@ TEST(CartesianControllerEnergyTank, TheStateMessageIsTheGainsInForce) {
     b.update();
   }
   const auto & data = b.controller->energy_tank_msg_.data;
-  ASSERT_EQ(data.size(), 21u);
+  ASSERT_EQ(data.size(), 93u);
   const auto & g = b.controller->admission_.gains;
   for (int i = 0; i < 6; ++i) {
     EXPECT_NEAR(data[i], g.k[i], 1e-3);
@@ -187,6 +188,23 @@ TEST(CartesianControllerEnergyTank, TheStateMessageIsTheGainsInForce) {
   EXPECT_NEAR(Eigen::Quaterniond(data[15], data[12], data[13], data[14]).angularDistance(b.orientation()), 0.0, 1e-6);
   EXPECT_NEAR(data[16], 0.0, 1e-6);
   EXPECT_LE(data[19], 0.08 + data[20] + 1e-9);
+  // The damping and the operational-space inertia in force, 6 x 6 each, along the same axes (the arm stands still).
+  const Eigen::Map<const Matrix6d> D(data.data() + 21), Lambda(data.data() + 57);
+  EXPECT_TRUE(D == Matrix6d(b.controller->damping));
+  EXPECT_TRUE(Lambda == b.controller->Lambda_);
+  EXPECT_GT(Lambda.diagonal().minCoeff(), 0.0);
+}
+
+// The store starts full by default; with start_full false it starts empty and a stiffening against a standing error waits.
+TEST(CartesianControllerEnergyTank, TheStoreStartsFullOrEmpty) {
+  Bench full(with(true)), empty(with(true, {{"energy_tank.start_full", false}}));
+  ASSERT_TRUE(full.configured && empty.configured);
+  EXPECT_EQ(full.controller->energy_tank_.level(), full.controller->params_.energy_tank.ceiling_j);
+  EXPECT_EQ(empty.controller->energy_tank_.level(), 0.0);
+  blocked(empty);
+  empty.set_stiffness(kNominal);
+  empty.update();
+  EXPECT_TRUE(empty.controller->admission_.held());
 }
 
 TEST(CartesianControllerEnergyTank, RefusesSettingsItCannotKeep) {

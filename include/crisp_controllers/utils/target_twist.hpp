@@ -6,11 +6,14 @@
  * so that the spring, the target's velocity and its acceleration together never push harder than the clipped spring alone
  * can. Free functions on fixed-size Eigen types, testable without ros2_control.
  *
- * Per axis i of the frame the stiffness, damping and clip are read in (the law's own frame, or the task frame T):
+ * Along and about the axes the stiffness, damping and clip are read in (the law's own frame, or the task frame T), with D the
+ * damping matrix there (diagonal for the per-axis design, full for the modal one; utils/damping_design.hpp) and
+ * b = D v the plain law's damping force, per axis i:
  *     c = clip_i,  s_i = min(1, c / c0_i)^2,  c0_i the controller's configured clip,
- *     f_i = k_i clamp(e_i, -c, c) + d_i s_i vd_i + m_i s_i ad_i,
+ *     f_i = k_i clamp(e_i, -c, c) + (D (s o vd))_i + m_i s_i ad_i,
  *           (vd, ad: the target's twist and acceleration, each times its feed-forward gain; m_i: the effective mass)
- *     w_i = clamp(f_i, -k_i c - d_i max(-v_i, 0), k_i c + d_i max(v_i, 0)) - d_i v_i
+ *     w_i = clamp(f_i, -k_i c + min(b_i, 0), k_i c + max(b_i, 0)) - b_i
+ * For a diagonal D, b_i = d_i v_i and (D (s o vd))_i = d_i s_i vd_i: the per-axis law.
  * As the error nears the clip in the target's direction, the spring takes the whole of k_i c and the velocity term gives
  * way one for one. With vd = 0 and ad = 0 the clamp is never reached and w is the plain law, bit for bit.
  *
@@ -21,10 +24,11 @@
  * direction of motion, and there the motion may be constrained.
  * The term assumes that the arm can follow. Where a contact stops it, the term is a force on the contact, within the bound.
  *
- * Bound. Take the push toward + (the other side by symmetry).
- *   v_i >= 0 (at rest against a contact, or moving toward +): w_i <= k_i c + d_i v_i - d_i v_i = k_i c.
- *   v_i <  0 (pushed back):                                   w_i <= k_i c + d_i |v_i|, the plain law's own maximum there.
- * The plain law reaches k_i c at v_i = 0, so its largest force on every axis is not exceeded. The forces an arm at rest
+ * Bound. Take the push toward + (the other side by symmetry). The plain law k_i clamp(e_i) - b_i is at most k_i c - b_i.
+ *   b_i >= 0 (b = 0 at rest against a contact):  w_i <= k_i c + b_i - b_i = k_i c.
+ *   b_i <  0:                                     w_i <= k_i c + |b_i|, the plain law's own maximum there.
+ * (For a diagonal D, b_i >= 0 is moving toward + and b_i < 0 being pushed back.)
+ * The plain law reaches k_i c at v = 0, so its largest force on every axis is not exceeded. The forces an arm at rest
  * can make fill the same box of half sides k_i c as without the term, so no oblique direction gains either. A clip lowered
  * while running lowers k_i c, and the bound with it, on the same cycle.
  *
@@ -32,7 +36,7 @@
  * configured one means a contact is being capped or expected, and a slower arm meets it softer. It is a square so that
  * the term is all but gone at a deep cap (5 mm of 30 mm: 0.03) and little changed by a small one (27 mm: 0.81).
  *
- * The allowance d_i v_i is what lets the arm keep up: a clamp at k_i c alone would leave the speed ceiling k_i c / d_i
+ * The allowance b_i is what lets the arm keep up: a clamp at k_i c alone would leave the speed ceiling k_i c / d_i
  * (600 N/m, 0.03 m, 184 N s/m: 98 mm/s) in place. It is gone on the cycle a contact stops the arm.
  */
 
@@ -70,7 +74,7 @@ inline Vector6d clip_share(const Vector6d & max_delta, const Vector6d & configur
  * @param configured_delta the six clips of the controller's parameters (a zero one: no velocity or inertia
  * term on that axis)
  * @param k the six stiffness values
- * @param d the six damping values
+ * @param D the damping matrix along and about the axes of R
  * @param m the six effective masses (kg, kg m^2) along and about the axes of R
  * @param twist_law the end effector's twist J dq in the law frame
  * @param target_twist_law the target's twist in the law frame, times the feed-forward gain
@@ -79,31 +83,31 @@ inline Vector6d clip_share(const Vector6d & max_delta, const Vector6d & configur
  */
 inline Vector6d impedance_wrench(
   const Eigen::Matrix3d & R, const Vector6d & error_law, const Vector6d & max_delta, const Vector6d & configured_delta,
-  const Vector6d & k, const Vector6d & d, const Vector6d & m, const Vector6d & twist_law,
+  const Vector6d & k, const task_frame::Matrix6d & D, const Vector6d & m, const Vector6d & twist_law,
   const Vector6d & target_twist_law, const Vector6d & target_acceleration_law, Vector6d * error_task_out = nullptr) {
   const Vector6d e = task_frame::clip(task_frame::to_task(R, error_law), max_delta);
   if (error_task_out != nullptr) {
     *error_task_out = e;
   }
-  const Vector6d v = task_frame::to_task(R, twist_law);
+  const Vector6d b = D * task_frame::to_task(R, twist_law);
   const Vector6d spring_max = k.cwiseProduct(max_delta);
-  const Vector6d upper = spring_max + d.cwiseProduct(v.cwiseMax(0.0));
-  const Vector6d lower = -spring_max + d.cwiseProduct(v.cwiseMin(0.0));
+  const Vector6d upper = spring_max + b.cwiseMax(0.0);
+  const Vector6d lower = -spring_max + b.cwiseMin(0.0);
   const Vector6d s = clip_share(max_delta, configured_delta);
   const Vector6d vd = s.cwiseProduct(task_frame::to_task(R, target_twist_law));
   const Vector6d ad = s.cwiseProduct(task_frame::to_task(R, target_acceleration_law));
-  const Vector6d drive = k.cwiseProduct(e) + d.cwiseProduct(vd) + m.cwiseProduct(ad);
-  const Vector6d w = drive.cwiseMax(lower).cwiseMin(upper) - d.cwiseProduct(v);
+  const Vector6d drive = k.cwiseProduct(e) + D * vd + m.cwiseProduct(ad);
+  const Vector6d w = drive.cwiseMax(lower).cwiseMin(upper) - b;
   return task_frame::from_task(R, w);
 }
 
 /** @brief The same without the inertia term. */
 inline Vector6d impedance_wrench(
   const Eigen::Matrix3d & R, const Vector6d & error_law, const Vector6d & max_delta, const Vector6d & configured_delta,
-  const Vector6d & k, const Vector6d & d, const Vector6d & twist_law, const Vector6d & target_twist_law,
+  const Vector6d & k, const task_frame::Matrix6d & D, const Vector6d & twist_law, const Vector6d & target_twist_law,
   Vector6d * error_task_out = nullptr) {
   return impedance_wrench(
-    R, error_law, max_delta, configured_delta, k, d, Vector6d::Zero(), twist_law, target_twist_law, Vector6d::Zero(),
+    R, error_law, max_delta, configured_delta, k, D, Vector6d::Zero(), twist_law, target_twist_law, Vector6d::Zero(),
     error_task_out);
 }
 

@@ -28,9 +28,16 @@ cartesian_controller:
     damping_ratio:
       type: double
       default_value: -1.0
-      description: "Damping ratio of all six axes, in force from the first cycle: the damping of axis i is 2 ratio sqrt(k_i m_i), recomputed every cycle from the stiffness in use and the effective mass or inertia along that axis (see variable_damping_ratio); d_pos_* and d_rot_* are then not read, and a message on variable_damping_ratio.topic replaces the ratio. Negative: d_pos_* and d_rot_* until the first such message."
+      description: "Damping ratio of all six axes (task.damping_design per_axis) or of every mode (modal), in force from the first cycle: per axis the damping of axis i is 2 ratio sqrt(k_i m_i), recomputed every cycle from the stiffness in use and the effective mass or inertia along that axis (see variable_damping_ratio); d_pos_* and d_rot_* are then not read, and under per_axis a message on variable_damping_ratio.topic replaces the ratio. Negative (per_axis only): d_pos_* and d_rot_* until the first such message."
       validation:
         bounds<>: [-1.0, 10.0]
+    damping_design:
+      type: string
+      default_value: "per_axis"
+      read_only: true
+      description: "How the damping follows the ratio (with task.damping_ratio > 0 or a ratio message; see include/crisp_controllers/utils/damping_design.hpp). per_axis: d_i = 2 ratio_i sqrt(k_i m_i) on the diagonal of the operational-space inertia, one ratio per axis. modal: the full 6 x 6 D = 2 ratio Lambda^1/2 (Lambda^-1/2 K Lambda^-1/2)^1/2 Lambda^1/2 (double diagonalisation), which gives every mode of the linearised Lambda xdd + D xd + K x = 0 the damping ratio task.damping_ratio, which must then be positive; no ratio topic is read (a ratio belongs to a mode, not an axis). Lambda is the operational-space inertia at the current configuration along the stiffness's axes, within the mass and inertia limits of variable_damping_ratio (each diagonal entry clamped, the couplings kept). Read only: set at configure."
+      validation:
+        one_of<>: [["per_axis", "modal"]]
     k_pos_x:
       type: double
       default_value: 500.0
@@ -369,7 +376,7 @@ cartesian_controller:
     topic:
       type: string
       default_value: "target_damping_ratio"
-      description: "Topic for per-axis damping ratios while running (std_msgs/Float64MultiArray, 6 elements: [x, y, z, rx, ry, rz], in the controller's frame: the end effector's with use_local_jacobian, else the base's). Until the first message the ratio is task.damping_ratio, and without one the damping comes from the task parameters. With a ratio the damping of axis i is 2 ratio_i sqrt(k_i m_i), recomputed every cycle: k_i the stiffness in use, m_i the diagonal of the operational-space inertia (J M^-1 J^T)^-1 at the current configuration (1 with use_operational_space, whose law already divides by it). Only one publisher is accepted, as for the other command topics."
+      description: "Topic for per-axis damping ratios while running (std_msgs/Float64MultiArray, 6 elements: [x, y, z, rx, ry, rz], in the controller's frame: the end effector's with use_local_jacobian, else the base's). Until the first message the ratio is task.damping_ratio, and without one the damping comes from the task parameters. With a ratio the damping of axis i is 2 ratio_i sqrt(k_i m_i), recomputed every cycle: k_i the stiffness in use, m_i the diagonal of the operational-space inertia (J M^-1 J^T)^-1 at the current configuration (1 with use_operational_space, whose law already divides by it). Only one publisher is accepted, as for the other command topics. Not read under task.damping_design modal."
     min:
       type: double
       default_value: 0.1
@@ -385,7 +392,7 @@ cartesian_controller:
     min_mass:
       type: double
       default_value: 0.1
-      description: "Floor on the translational effective mass m_i [kg] used for the damping."
+      description: "Floor on the translational effective mass m_i [kg] used for the damping (a safety limit; with the inertia limits below it bounds the whole operational-space inertia by the congruence S Lambda S that brings each diagonal entry within its limits and keeps the couplings, utils/damping_design.hpp)."
       validation:
         bounds<>: [0.0, 1000.0]
     max_mass:
@@ -417,7 +424,7 @@ cartesian_controller:
     max_damping_step:
       type: double
       default_value: 1.0
-      description: "Sampled-damping guard: if dt times the largest eigenvalue of M^-1 J^T D J exceeds this value (a sampled damper with a one-cycle delay is unstable near 1, without delay near 2), all six damping values are scaled down by the same factor. dt is 1 / the controller's update rate. 0 disables the guard."
+      description: "Sampled-damping guard: if dt times the largest eigenvalue of M^-1 J^T D J exceeds this value (a sampled damper with a one-cycle delay is unstable near 1, without delay near 2), the whole damping matrix is scaled down by one factor (dt lambda_max(Lambda^-1 D), for a diagonal or a full D). dt is 1 / the controller's update rate. 0 disables the guard."
       validation:
         bounds<>: [0.0, 2.0]
 
@@ -500,14 +507,19 @@ cartesian_controller:
       type: double
       default_value: 0.2
       read_only: true
-      description: "Largest level [J], and the level at each activation: the most that gain changes can add at once. The damping's energy beyond it is lost to the tank."
+      description: "Largest level [J], and the level at each activation with start_full: the most that gain changes can add at once. The damping's energy beyond it is lost to the tank."
       validation:
         bounds<>: [0.0, 100.0]
+    start_full:
+      type: bool
+      default_value: true
+      read_only: true
+      description: "true: the store is full (ceiling_j) at each activation, so one change worth the ceiling passes at once. false: it starts empty, and every change that adds energy waits for the damping's heat."
     topic:
       type: string
       default_value: "gains_in_force"
       read_only: true
-      description: "Topic of the gains in force and the tank's state (std_msgs/Float64MultiArray, 21 elements): [0-5] stiffness [x, y, z, rx, ry, rz] along and about the axes in use, [6-11] error clip (m, rad), [12-15] those axes in the base frame as a quaternion [x, y, z, w], [16] tank level [J], [17] pending share of the change asked for (0: all in force), [18] 1 while a change is held back, else 0, [19] energy added by gain changes since activation [J], [20] damping energy credited since activation [J]. Between two messages held is remembered: 1 if any cycle since the last message was held, and the pending share is then the largest."
+      description: "Topic of the gains in force and the tank's state (std_msgs/Float64MultiArray, 93 elements): [0-5] stiffness [x, y, z, rx, ry, rz] along and about the axes in use, [6-11] error clip (m, rad), [12-15] those axes in the base frame as a quaternion [x, y, z, w], [16] tank level [J], [17] pending share of the change asked for (0: all in force), [18] 1 while a change is held back, else 0, [19] energy added by gain changes since activation [J], [20] damping energy credited since activation [J], [21-56] the damping matrix D in force along and about the same axes, 6 x 6 (N s/m, N s, N m s/rad; symmetric, so row and column order agree; diagonal under per_axis), [57-92] the operational-space inertia Lambda at the current configuration along and about the same axes, within the mass and inertia limits, 6 x 6 (kg, kg m, kg m^2), the one the damping was taken on (the identity with use_operational_space). In the base frame, with Rbar = blkdiag(R, R) and R the quaternion's rotation: Rbar D Rbar^T, Rbar Lambda Rbar^T. Between two messages held is remembered: 1 if any cycle since the last message was held, and the pending share is then the largest."
     publish_rate:
       type: double
       default_value: 50.0

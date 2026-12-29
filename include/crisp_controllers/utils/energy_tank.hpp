@@ -31,16 +31,19 @@
  * The matrix keeps the eigenvalues k_i, each between its old and its requested value, on orthogonal axes, so it stays
  * symmetric and positive definite where both ends are.
  *
- * Filling (DampingWork). The law's force besides the spring, f_d = d (u - v) + m a, is a damper between the arm (velocity v)
+ * Filling (DampingWork). The law's force besides the spring, f_d = D (u - v) + m a, is a damper between the arm (velocity v)
  * and a point that moves at u, the share of the target's velocity that the law passes on (0 without a target twist), plus
- * the inertia term. Where the law's force bound cuts u and a, both are cut by one factor per axis; u is the velocity left.
- * The damper turns d (u - v)^2 into heat. This is the power counted, for this reason. Let the operator's power be what the
- * target does at the far ends of the two elements, f_s v_target + f_d u (and the inertia term's m a v). Then
- *     power into the arm + dV/dt = operator's power + (energy added by gain changes) - d (u - v)^2,
+ * the inertia term; D is the damping matrix, symmetric and positive semi-definite, diagonal for the per-axis design. Where
+ * the law's force bound cuts the target's terms, it cuts them by one factor per axis; u is the velocity left, the target's
+ * velocity times those factors. For a full D the force the bound leaves on an axis is then not exactly D (u - v): the
+ * difference is counted with the inertia term, as a force of the operator's. The damper turns (u - v)^T D (u - v) into
+ * heat. This is the power counted, for this reason. Let the operator's power be what the target does at the far ends of
+ * the two elements, f_s v_target + f_d u (and the inertia term's m a v). Then
+ *     power into the arm + dV/dt = operator's power + (energy added by gain changes) - (u - v)^T D (u - v),
  * so if gain changes are paid from that heat, the arm and its spring never receive more than the operator put in, plus the
- * tank's initial level. The controller starts the store full at its ceiling: one release of the ceiling at once is
- * accepted, at any time, and never more. d v^2 would be wrong: an arm that moves with its target loses nothing in the damper, yet d v^2 is
- * large. d (v_target - v)^2 would be wrong where the law passes on only a share of the target's velocity.
+ * tank's initial level. The controller starts the store full at its ceiling (energy_tank.start_full): one release of the
+ * ceiling at once is accepted, at any time, and never more; or empty, so that every change is paid by heat first. v^T D v would be wrong: an arm that moves with its target loses nothing in the damper, yet
+ * v^T D v is large. (v_target - v)^T D (v_target - v) would be wrong where the law passes on only a share of the target's velocity.
  * The force is held over a cycle while v changes, so the heat of a cycle is f_d . (u - (v_n + v_n+1) / 2) dt: it is counted
  * one cycle later, when v_n+1 is known. A cycle in which the held force works the other way counts as a debt, which later
  * heat pays off before the tank sees any. So the total credited never falls and never exceeds the damper's.
@@ -168,24 +171,24 @@ struct Damper {
  * @param wrench_law the law's wrench, spring included
  * @param error_task the clipped error along the axes of R
  * @param k the stiffness values
- * @param d the damping values
+ * @param D the damping matrix along and about the axes of R
  * @param twist_law the end effector's twist
  * @param u_task the target's velocity as the law uses it before its force bound, along the axes of R
  * @param inertia_task the inertia term's force before the bound, along the axes of R
  */
 inline Damper damper(
   const Eigen::Matrix3d & R, const Eigen::Matrix3d & R_base_law, const Vector6d & wrench_law, const Vector6d & error_task,
-  const Vector6d & k, const Vector6d & d, const Vector6d & twist_law, const Vector6d & u_task,
+  const Vector6d & k, const task_frame::Matrix6d & D, const Vector6d & twist_law, const Vector6d & u_task,
   const Vector6d & inertia_task) {
   const Vector6d v = task_frame::to_task(R, twist_law);
-  const Vector6d drive = task_frame::to_task(R, wrench_law) - k.cwiseProduct(error_task) + d.cwiseProduct(v);
-  Vector6d u, force;
+  const Vector6d drive = task_frame::to_task(R, wrench_law) - k.cwiseProduct(error_task) + D * v;
+  const Vector6d unbounded = D * u_task + inertia_task;
+  Vector6d u;
   for (int i = 0; i < 6; ++i) {
-    const double unbounded = d[i] * u_task[i] + inertia_task[i];
-    const double share = unbounded != 0.0 ? std::clamp(drive[i] / unbounded, 0.0, 1.0) : 1.0;
+    const double share = unbounded[i] != 0.0 ? std::clamp(drive[i] / unbounded[i], 0.0, 1.0) : 1.0;
     u[i] = share * u_task[i];
-    force[i] = d[i] * (u[i] - v[i]);
   }
+  const Vector6d force = D * (u - v);
   Damper out;
   out.force = task_frame::from_task(R_base_law, task_frame::from_task(R, force));
   out.far_end = task_frame::from_task(R_base_law, task_frame::from_task(R, u));

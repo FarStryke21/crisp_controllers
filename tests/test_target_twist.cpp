@@ -12,8 +12,11 @@
 namespace tt = crisp_controllers::target_twist;
 namespace tf = crisp_controllers::task_frame;
 using tt::Vector6d;
+using tf::Matrix6d;
 
 namespace {
+
+Matrix6d diag(const Vector6d & d) { return d.asDiagonal(); }
 
 struct Draw {
   Eigen::Matrix3d R;
@@ -43,7 +46,7 @@ struct Axis {
   double wrench(double xd, double vd) const {
     const Vector6d w = tt::impedance_wrench(
       Eigen::Matrix3d::Identity(), Vector6d::Constant(xd - x), Vector6d::Constant(clip), Vector6d::Constant(0.03), Vector6d::Constant(k),
-      Vector6d::Constant(d), Vector6d::Constant(v), Vector6d::Constant(gain * vd));
+      diag(Vector6d::Constant(d)), Vector6d::Constant(v), Vector6d::Constant(gain * vd));
     return w[0];
   }
   void step(double xd, double vd) {
@@ -70,7 +73,7 @@ Vector6d without_inertia_term(const Draw & s) {
 }
 
 Vector6d with_inertia_term(const Draw & s, const Vector6d & m, const Vector6d & ad) {
-  return tt::impedance_wrench(s.R, s.e, s.clip, s.clip0, s.k, s.d, m, s.v, s.vd, ad);
+  return tt::impedance_wrench(s.R, s.e, s.clip, s.clip0, s.k, diag(s.d), m, s.v, s.vd, ad);
 }
 
 struct Following {
@@ -88,7 +91,7 @@ Following follow(Axis a, double true_mass, double gain_a, double length, double 
     const double ad = length / (time * time) * 60.0 * u * (1.0 - u) * (1.0 - 2.0 * u);
     const Vector6d w = tt::impedance_wrench(
       Eigen::Matrix3d::Identity(), Vector6d::Constant(xd - a.x), Vector6d::Constant(a.clip), Vector6d::Constant(0.03),
-      Vector6d::Constant(a.k), Vector6d::Constant(a.d), Vector6d::Constant(a.m), Vector6d::Constant(a.v),
+      Vector6d::Constant(a.k), diag(Vector6d::Constant(a.d)), Vector6d::Constant(a.m), Vector6d::Constant(a.v),
       Vector6d::Constant(a.gain * vd), Vector6d::Constant(gain_a * ad));
     out.lag = std::max(out.lag, xd - a.x);
     out.overrun = std::max(out.overrun, a.x - length);
@@ -116,8 +119,8 @@ TEST(TargetTwist, NoTargetTwistIsThePlainLawBitForBit) {
   for (int n = 0; n < 500; ++n) {
     const Draw s = draw(gen);
     const Eigen::Matrix3d R = n % 2 ? s.R : Eigen::Matrix3d(Eigen::Matrix3d::Identity());
-    const Vector6d with = tt::impedance_wrench(R, s.e, s.clip, s.clip0, s.k, s.d, s.v, Vector6d::Zero());
-    const Vector6d without = tf::impedance_wrench(R, s.e, true, s.clip, s.k, s.d, s.v);
+    const Vector6d with = tt::impedance_wrench(R, s.e, s.clip, s.clip0, s.k, diag(s.d), s.v, Vector6d::Zero());
+    const Vector6d without = tf::impedance_wrench(R, s.e, true, s.clip, s.k, diag(s.d), s.v);
     for (int i = 0; i < 6; ++i) {
       EXPECT_EQ(with[i], without[i]) << "draw " << n << " axis " << i;
     }
@@ -133,7 +136,7 @@ TEST(TargetTwist, ForceNeverAboveThePlainLawsMaximum) {
       s.v.setZero();  // blocked
     }
     const Vector6d w =
-      tf::to_task(s.R, tt::impedance_wrench(s.R, s.e, s.clip, s.clip0, s.k, s.d, s.v, s.vd));
+      tf::to_task(s.R, tt::impedance_wrench(s.R, s.e, s.clip, s.clip0, s.k, diag(s.d), s.v, s.vd));
     const Vector6d v = tf::to_task(s.R, s.v);
     for (int i = 0; i < 6; ++i) {
       const double box = s.k[i] * s.clip[i];
@@ -213,7 +216,7 @@ TEST(InertiaTerm, OffIsTheLawWithoutItBitForBit) {
   for (int n = 0; n < 2000; ++n) {
     const Draw s = draw(gen);
     const Vector6d want = without_inertia_term(s);
-    const Vector6d no_term = tt::impedance_wrench(s.R, s.e, s.clip, s.clip0, s.k, s.d, s.v, s.vd);
+    const Vector6d no_term = tt::impedance_wrench(s.R, s.e, s.clip, s.clip0, s.k, diag(s.d), s.v, s.vd);
     const Vector6d no_acceleration = with_inertia_term(s, Vector6d::Constant(10.0), Vector6d::Zero());
     for (int i = 0; i < 6; ++i) {
       EXPECT_EQ(no_term[i], want[i]) << "draw " << n << " axis " << i;
