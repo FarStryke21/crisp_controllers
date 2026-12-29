@@ -103,10 +103,18 @@ TEST(CartesianControllerComplianceCentre, RefusedCentresAndTheReport) {
   set_centre(b, Eigen::Vector3d(std::nan(""), 0.0, 0.0));
   b.update();
   EXPECT_TRUE(b.controller->centre_command_ == kTip);
-  EXPECT_TRUE(b.controller->centre_ == kTip);
+  EXPECT_LT((b.controller->centre_ - kTip).norm(), 1e-12);  // carried through the frame, so equal to rounding
   const auto & data = b.controller->energy_tank_msg_.data;
   ASSERT_EQ(data.size(), 96u);
   for (int i = 0; i < 3; ++i) {
-    EXPECT_EQ(data[93 + i], kTip[i]);
+    EXPECT_NEAR(data[93 + i], kTip[i], 1e-12);
   }
+}
+
+int main(int argc, char ** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  rclcpp::init(argc, argv);
+  const int result = RUN_ALL_TESTS();
+  rclcpp::shutdown();
+  return result;
 }
